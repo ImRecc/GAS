@@ -9,6 +9,9 @@
 class UAbilitySystemComponent;
 class UDoomAttributeSet;
 class UGameplayAbility;
+class UNiagaraComponent;
+class UStaticMeshComponent;
+class URainNightProfileData;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnCharacterDiedSignature, AActor*, DeadActor, AActor*, KillerActor);
 
@@ -65,10 +68,61 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "GAS|Combat")
 	FOnCharacterDiedSignature OnCharacterDied;
 
+	// =========================================================================
+	// 雨夜氛围特效（受光浮尘小方块 + 纯材质同心相机雨幕，仅玩家控制角色生效）
+	// =========================================================================
+
+	/** 是否启用赛博霓虹浮尘粒子（基类默认关闭，BP_PlayerCharacter 默认开启） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VFX|RainNight")
+	bool bEnableCyberMotes = false;
+
+	/** 是否启用方案 R1 GPU 空间细雨丝（基类默认关闭，BP_PlayerCharacter 默认开启） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VFX|RainNight")
+	bool bEnableRainStreaks = false;
+
+	/** 是否启用旧版双层同心相机雨幕圆柱（已默认停用止血） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VFX|RainNight")
+	bool bEnableRainCurtain = false;
+
+	/** 集中雨夜配置资产（可像 Material Instance 一样快捷调参） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VFX|RainNight")
+	TObjectPtr<URainNightProfileData> RainNightProfile = nullptr;
+
+	/** 内层雨幕半径 (cm) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VFX|RainNight|RainCurtain", meta = (ClampMin = "60.0", UIMin = "100.0", UIMax = "400.0"))
+	float RainCurtainInnerRadiusCm = 180.0f;
+
+	/** 外层雨幕半径 (cm) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VFX|RainNight|RainCurtain", meta = (ClampMin = "120.0", UIMin = "200.0", UIMax = "800.0"))
+	float RainCurtainOuterRadiusCm = 420.0f;
+
+	/** 雨幕圆柱总高度 (cm) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VFX|RainNight|RainCurtain", meta = (ClampMin = "200.0", UIMin = "400.0", UIMax = "1500.0"))
+	float RainCurtainHeightCm = 750.0f;
+
+	/** 立即同步浮尘开关与双层雨幕显示/尺寸（支持编辑器与运行时动态开关） */
+	UFUNCTION(BlueprintCallable, CallInEditor, Category = "VFX|RainNight")
+	void RefreshAtmosphereVFX();
+
 protected:
 	virtual void PossessedBy(AController* NewController) override;
 	virtual void BeginPlay() override;
 	virtual void Landed(const FHitResult& Hit) override;
+#if WITH_EDITOR
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+#endif
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "VFX|RainNight")
+	TObjectPtr<UNiagaraComponent> CyberMotesVFX;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "VFX|RainNight")
+	TObjectPtr<UNiagaraComponent> RainStreaksVFX;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "VFX|RainNight")
+	TObjectPtr<UStaticMeshComponent> RainCurtainInnerMesh;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "VFX|RainNight")
+	TObjectPtr<UStaticMeshComponent> RainCurtainOuterMesh;
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "GAS")
 	UAbilitySystemComponent* AbilitySystemComponent;

@@ -117,6 +117,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Neon|Light")
 	bool bCastLightShadows = false;
 
+	/** 矩形光是否投射体积雾阴影（GTX 1660S 默认关闭） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Neon|Light")
+	bool bCastVolumetricShadow = false;
+
+	/** 体积雾散射光晕强度（开启体积雾后控制彩色霓虹雾晕浓度） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Neon|Light", meta = (ClampMin = "0.0", UIMin = "0.0", UIMax = "10.0"))
+	float VolumetricScatteringIntensity = 2.5f;
+
 	/** 光源强度单位（默认 Candelas，可切换 Lumens 或 Unitless） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Neon|Light")
 	ELightUnits LightUnits = ELightUnits::Candelas;
@@ -132,6 +140,14 @@ public:
 	/** RectLight 遮光板张开角度 (度)，收窄可减少不必要溢光 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Neon|Light", meta = (ClampMin = "0.0", ClampMax = "90.0", UIMin = "0.0", UIMax = "90.0"))
 	float LightBarnDoorAngle = 88.0f;
+
+	/** 矩形光有效光源高度倍率（拉大可使湿地面反光更柔和，不影响灯条实体粗细） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Neon|Light", meta = (ClampMin = "0.5", UIMin = "1.0", UIMax = "8.0"))
+	float LightSourceHeightScale = 2.5f;
+
+	/** 矩形光光源高度手动覆盖 (cm)；大于 0 时优先于倍率计算 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Neon|Light", meta = (ClampMin = "0.0", UIMin = "0.0", UIMax = "500.0"))
+	float LightSourceHeightOverrideCm = 0.0f;
 
 	/** 基础材质（默认使用 /Game/customMaterials/LevelEnv/M_NeonSign_Base） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Neon|Material")

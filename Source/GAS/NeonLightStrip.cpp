@@ -50,6 +50,8 @@ ANeonLightStrip::ANeonLightStrip()
 	RectLight = CreateDefaultSubobject<URectLightComponent>(TEXT("RectLight"));
 	RectLight->SetupAttachment(SceneRoot);
 	RectLight->SetCastShadows(false);
+	RectLight->SetCastVolumetricShadow(false);
+	RectLight->SetVolumetricScatteringIntensity(VolumetricScatteringIntensity);
 	RectLight->SetIntensityUnits(LightUnits);
 	RectLight->SetIntensity(LightIntensity);
 	RectLight->SetAttenuationRadius(LightAttenuationRadius);
@@ -200,12 +202,17 @@ void ANeonLightStrip::ApplyVisualSettings()
 		RectLight->SetVisibility(bEnableLight);
 		RectLight->SetHiddenInGame(!bEnableLight);
 		RectLight->SetCastShadows(bCastLightShadows);
+		RectLight->SetCastVolumetricShadow(bCastVolumetricShadow);
+		RectLight->SetVolumetricScatteringIntensity(bEnableLight ? VolumetricScatteringIntensity : 0.0f);
 		RectLight->SetIntensityUnits(LightUnits);
 		RectLight->SetLightColor(NeonColor, true);
 		RectLight->SetIntensity(bEnableLight ? LightIntensity : 0.0f);
 		RectLight->SetAttenuationRadius(LightAttenuationRadius);
+		const float TargetSourceHeight = (LightSourceHeightOverrideCm > 0.0f)
+			? LightSourceHeightOverrideCm
+			: FMath::Max(8.0f, SafeWidth * FMath::Max(0.5f, LightSourceHeightScale));
 		RectLight->SetSourceWidth(SafeLength);
-		RectLight->SetSourceHeight(SafeWidth);
+		RectLight->SetSourceHeight(TargetSourceHeight);
 		RectLight->SetBarnDoorAngle(LightBarnDoorAngle);
 	}
 }
