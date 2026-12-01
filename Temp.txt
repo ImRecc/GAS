@@ -1,1 +1,3 @@
-﻿
+﻿exec(open(r"D:/UE5/GAS/Scripts/setup_rain_night_atmosphere.py", encoding="utf-8").read())
+
+exec(open(r"D:/UE5/GAS/Scripts/build_city_horizon.py", encoding="utf-8").read())
