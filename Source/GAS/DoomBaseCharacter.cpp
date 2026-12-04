@@ -1,11 +1,14 @@
 #include "DoomBaseCharacter.h"
 #include "AbilitySystemComponent.h"
 #include "DoomAttributeSet.h"
+#include "GASAudioSubsystem.h"
 #include "AbilitySystemBlueprintLibrary.h"
+#include "PhysicalMaterials/PhysicalMaterial.h"
 #include "NiagaraComponent.h"
 #include "NiagaraSystem.h"
 #include "RainNightProfileData.h"
 #include "Components/StaticMeshComponent.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "Engine/CollisionProfile.h"
 #include "Engine/StaticMesh.h"
 #include "Materials/MaterialInterface.h"
@@ -107,6 +110,70 @@ void ADoomBaseCharacter::BeginPlay()
 	}
 
 	RefreshAtmosphereVFX();
+}
+
+void ADoomBaseCharacter::Tick(float DeltaTime)
+{
+	Super::Tick(DeltaTime);
+
+	if (!bEnableAutoFootsteps || bIsDead || (bAutoFootstepsPlayerOnly && !IsPlayerControlled()))
+	{
+		return;
+	}
+
+	const UCharacterMovementComponent* CMC = GetCharacterMovement();
+	if (!CMC || !CMC->IsMovingOnGround())
+	{
+		// 腾空时不计步，落稳开始跑动时可快速响出落地后的第一脚
+		AccumulatedFootstepDistanceCm = FootstepStrideDistanceCm * 0.65f;
+		return;
+	}
+
+	UGASAudioSubsystem* AudioSub = GetWorld() ? GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr;
+	bool bSuppressFootsteps = false;
+	if (AbilitySystemComponent)
+	{
+		const FGameplayTag SlideTag = FGameplayTag::RequestGameplayTag(FName("Ability.CrouchSlide"), false);
+		const FGameplayTag WallSlideTag = FGameplayTag::RequestGameplayTag(FName("State.Movement.WallSliding"), false);
+		if ((SlideTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(SlideTag))
+			|| (WallSlideTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(WallSlideTag)))
+		{
+			bSuppressFootsteps = true;
+		}
+	}
+
+	if (!bSuppressFootsteps && AudioSub)
+	{
+		if (AudioSub->IsManagedLoopActive(this, FName(TEXT("Slide")))
+			|| AudioSub->IsManagedLoopActive(this, FName(TEXT("WallSlide"))))
+		{
+			bSuppressFootsteps = true;
+		}
+	}
+
+	if (bSuppressFootsteps)
+	{
+		AccumulatedFootstepDistanceCm = 0.0f;
+		return;
+	}
+
+	const float HorizSpeed = GetVelocity().Size2D();
+	if (HorizSpeed < MinFootstepSpeedCmPerSec)
+	{
+		AccumulatedFootstepDistanceCm = FMath::Max(0.0f, AccumulatedFootstepDistanceCm - 300.0f * DeltaTime);
+		return;
+	}
+
+	const float SafeStride = FMath::Max(FootstepStrideDistanceCm, 40.0f);
+	AccumulatedFootstepDistanceCm += HorizSpeed * DeltaTime;
+	if (AccumulatedFootstepDistanceCm >= SafeStride)
+	{
+		AccumulatedFootstepDistanceCm = FMath::Fmod(AccumulatedFootstepDistanceCm, SafeStride);
+		if (AudioSub)
+		{
+			AudioSub->TriggerActorFootstep(this, bIsCrouched ? 0.45f : 1.0f);
+		}
+	}
 }
 
 void ADoomBaseCharacter::RefreshAtmosphereVFX()
@@ -238,7 +305,26 @@ void ADoomBaseCharacter::PostEditChangeProperty(FPropertyChangedEvent& PropertyC
 
 void ADoomBaseCharacter::Landed(const FHitResult& Hit)
 {
+	// Super::Landed 会清零 Velocity.Z，必须在之前捕获下落速度
+	const float FallSpeed = FMath::Abs(GetVelocity().Z);
+
+	RestoreBallisticMovementParams();
+
 	Super::Landed(Hit);
+
+	if (FallSpeed >= 260.0f)
+	{
+		if (UGASAudioSubsystem* AudioSub = GetWorld() ? GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+		{
+			const EPhysicalSurface Surface = Hit.PhysMaterial.IsValid()
+				? UPhysicalMaterial::DetermineSurfaceType(Hit.PhysMaterial.Get())
+				: EPhysicalSurface::SurfaceType_Default;
+			const float VolScale = FMath::GetMappedRangeValueClamped(FVector2D(260.0f, 1100.0f), FVector2D(0.45f, 1.0f), FallSpeed);
+			const FVector LandLoc = Hit.ImpactPoint.IsNearlyZero() ? GetActorLocation() : FVector(Hit.ImpactPoint);
+			const FVector LandNormal = Hit.ImpactNormal.IsNearlyZero() ? FVector::UpVector : FVector(Hit.ImpactNormal);
+			AudioSub->PlaySurfaceFeedback(EGASFeedbackEvent::Land, Surface, LandLoc, LandNormal, this, VolScale);
+		}
+	}
 
 	// 着地时广播 GAS 状态事件
 	if (AbilitySystemComponent)
@@ -249,11 +335,68 @@ void ADoomBaseCharacter::Landed(const FHitResult& Hit)
 	}
 }
 
+void ADoomBaseCharacter::ExecuteBallisticArcLaunch(FVector LaunchVelocity, float ExpectedDurationSeconds)
+{
+	if (UCharacterMovementComponent* CMC = GetCharacterMovement())
+	{
+		if (!bIsInBallisticArc)
+		{
+			SavedBrakingDecelFalling = CMC->BrakingDecelerationFalling;
+			SavedFallingLateralFriction = CMC->FallingLateralFriction;
+			bIsInBallisticArc = true;
+		}
+		CMC->BrakingDecelerationFalling = 0.0f;
+		CMC->FallingLateralFriction = 0.0f;
+	}
+
+	LaunchCharacter(LaunchVelocity, true, true);
+
+	if (UWorld* World = GetWorld())
+	{
+		const float Timeout = FMath::Clamp(ExpectedDurationSeconds + 0.45f, 0.35f, 3.0f);
+		World->GetTimerManager().SetTimer(
+			BallisticArcRestoreTimerHandle,
+			this,
+			&ADoomBaseCharacter::RestoreBallisticMovementParams,
+			Timeout,
+			false
+		);
+	}
+}
+
+void ADoomBaseCharacter::RestoreBallisticMovementParams()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(BallisticArcRestoreTimerHandle);
+	}
+
+	if (!bIsInBallisticArc)
+	{
+		return;
+	}
+
+	if (UCharacterMovementComponent* CMC = GetCharacterMovement())
+	{
+		CMC->BrakingDecelerationFalling = SavedBrakingDecelFalling;
+		CMC->FallingLateralFriction = SavedFallingLateralFriction;
+	}
+	bIsInBallisticArc = false;
+}
+
 void ADoomBaseCharacter::OnDashCountChanged(const FOnAttributeChangeData& Data)
 {
 	if (!Attributes || !GetWorld())
 	{
 		return;
+	}
+
+	if (IsPlayerControlled() && Data.NewValue < Data.OldValue)
+	{
+		if (UGASAudioSubsystem* AudioSub = GetWorld()->GetSubsystem<UGASAudioSubsystem>())
+		{
+			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::Dash, GetActorLocation(), this);
+		}
 	}
 
 	float CurrentDash = Data.NewValue;

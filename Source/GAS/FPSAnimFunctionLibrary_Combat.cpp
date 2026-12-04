@@ -2,6 +2,7 @@
 
 #include "FPSAnimFunctionLibrary.h"
 #include "DoomAttributeSet.h"
+#include "GASAudioSubsystem.h"
 #include "AbilitySystemBlueprintLibrary.h"
 #include "AbilitySystemComponent.h"
 #include "GameplayEffect.h"
@@ -56,6 +57,13 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 
 				TargetASC->ApplyGameplayEffectSpecToSelf(*SpecHandle.Data.Get());
 
+				if (UGASAudioSubsystem* AudioSub = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+				{
+					const FGameplayTag WeakspotTag = FGameplayTag::RequestGameplayTag(FName("Event.Hit.Weakspot"), false);
+					const bool bIsWeakspot = WeakspotTag.IsValid() && HitEventTag.IsValid() && HitEventTag.MatchesTag(WeakspotTag);
+					AudioSub->NotifyCombatHit(InstigatorActor, TargetActor, bIsWeakspot, TargetActor->GetActorLocation(), FVector::UpVector);
+				}
+
 				// 发送受击打断事件（例如 Event.Hit.Weakspot 触发 GA_Enemy_HitReact 打断蓄力与赋予硬直）
 				if (HitEventTag.IsValid())
 				{
@@ -75,6 +83,13 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 	// 2. 传统通用 Fallback：对非 GAS 对象调用引擎原生伤害
 	AController* InstigatorController = InstigatorActor ? InstigatorActor->GetInstigatorController() : nullptr;
 	UGameplayStatics::ApplyDamage(TargetActor, DamageAmount, InstigatorController, InstigatorActor, nullptr);
+
+	if (UGASAudioSubsystem* AudioSub = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+	{
+		const FGameplayTag WeakspotTag = FGameplayTag::RequestGameplayTag(FName("Event.Hit.Weakspot"), false);
+		const bool bIsWeakspot = WeakspotTag.IsValid() && HitEventTag.IsValid() && HitEventTag.MatchesTag(WeakspotTag);
+		AudioSub->NotifyCombatHit(InstigatorActor, TargetActor, bIsWeakspot, TargetActor->GetActorLocation(), FVector::UpVector);
+	}
 
 	return true;
 }
@@ -255,6 +270,18 @@ int32 UFPSAnimFunctionLibrary::CFLF_ExplodeRadialDamage(
 	if (bDrawDebug)
 	{
 		DrawDebugSphere(World, ExplodeCenter, Radius, 24, FColor::Red, false, 1.0f, 0, 2.0f);
+	}
+
+	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	{
+		AudioSub->PlaySurfaceFeedback(
+			EGASFeedbackEvent::Explosion,
+			EPhysicalSurface::SurfaceType_Default,
+			ExplodeCenter,
+			FVector::UpVector,
+			DamageCauser
+		);
+		AudioSub->TriggerMusicDuck(0.24f, 0.45f);
 	}
 
 	// 1. 获取攻击者所属阵营

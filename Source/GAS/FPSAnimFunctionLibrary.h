@@ -10,6 +10,7 @@
 #include "EnemyMovesetData.h"
 #include "FPSAnimFunctionLibrary.generated.h"
 
+class ACharacter;
 class UGameplayEffect;
 class UGameplayAbility;
 class UAbilitySystemComponent;
@@ -326,6 +327,43 @@ public:
 		AActor* SelfBot,
 		float MaxSearchRadius = 5000.0f,
 		bool bRequireLineOfSight = false
+	);
+
+	/**
+	 * 闭式物理运动学求解器：计算从起点抛物线跃迁到目标落点所需的初速度与飞行时长
+	 * @param Character 角色指针（用于读取重力与保底起点）
+	 * @param StartLocation 起跳点（若近乎零向量则自动回退到 Character 当前坐标）
+	 * @param TargetLocation 目标落点（若近乎零向量则直接返回 false）
+	 * @param MinApexClearanceCm 抛物线最高点至少高出起/终点较大值的净空裕量（默认 135cm）
+	 * @param MaxLaunchSpeed 允许的最大合速度上限（<=0 表示不限速；超限时返回 false 并输出限幅速度）
+	 * @param OutLaunchVelocity 输出推荐起跳初速度
+	 * @param OutFlightTimeSeconds 输出预计滞空时长（秒）
+	 * @return 是否成功解算出不超速的抛物线
+	 */
+	UFUNCTION(BlueprintPure, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_CalculateArcLaunchVelocity", Keywords = "AI Jump Arc Trajectory Velocity Ballistic Launch CFLF", MinApexClearanceCm = "135.0", MaxLaunchSpeed = "2600.0"))
+	static bool CFLF_CalculateArcLaunchVelocity(
+		const ACharacter* Character,
+		FVector StartLocation,
+		FVector TargetLocation,
+		float MinApexClearanceCm,
+		float MaxLaunchSpeed,
+		FVector& OutLaunchVelocity,
+		float& OutFlightTimeSeconds
+	);
+
+	/**
+	 * 立即驱动角色按抛物线无空中摩擦跃迁至指定目标位置（供 NavLink 跳跃与精英跨层跳砸共用）
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_LaunchCharacterArcToLocation", Keywords = "AI Jump Arc Launch Character Ballistic CFLF", MinApexClearanceCm = "135.0", MaxLaunchSpeed = "2600.0", bFaceTargetYaw = "true", bDrawDebugArc = "false"))
+	static bool CFLF_LaunchCharacterArcToLocation(
+		ACharacter* Character,
+		FVector TargetLocation,
+		float MinApexClearanceCm,
+		float MaxLaunchSpeed,
+		bool bFaceTargetYaw,
+		bool bDrawDebugArc,
+		FVector& OutLaunchVelocity,
+		float& OutFlightTimeSeconds
 	);
 #pragma endregion
 

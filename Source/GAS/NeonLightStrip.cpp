@@ -1,5 +1,6 @@
 #include "NeonLightStrip.h"
 
+#include "GASAudioSubsystem.h"
 #include "Components/AudioComponent.h"
 #include "Components/RectLightComponent.h"
 #include "Components/SceneComponent.h"
@@ -79,6 +80,47 @@ void ANeonLightStrip::BeginPlay()
 	const bool bShouldTick = (PulseMode != ENeonPulseMode::Static);
 	SetActorTickEnabled(bShouldTick);
 	PulseElapsedSeconds = PulsePhaseOffset;
+
+	if (HumAudio && GetWorld())
+	{
+		if (!HumAudio->Sound)
+		{
+			if (const UGASAudioSubsystem* AudioSub = GetWorld()->GetSubsystem<UGASAudioSubsystem>())
+			{
+				if (const UGASFeedbackLibraryData* Lib = AudioSub->GetFeedbackLibrary())
+				{
+					bool bUsedFallback = false;
+					if (const FGASSurfaceFeedbackRow* Row = Lib->FindRow(EGASFeedbackEvent::Env_NeonHum, EPhysicalSurface::SurfaceType_Default, bUsedFallback))
+					{
+						for (const TObjectPtr<USoundBase>& Snd : Row->Entry.SoundVariations)
+						{
+							if (Snd != nullptr)
+							{
+								HumAudio->SetSound(Snd.Get());
+								HumAudio->SetVolumeMultiplier(Row->Entry.VolumeMultiplier);
+								if (Row->Entry.AttenuationOverride)
+								{
+									HumAudio->AttenuationSettings = Row->Entry.AttenuationOverride;
+								}
+								if (Row->Entry.ConcurrencyOverride)
+								{
+									HumAudio->ConcurrencySet.Add(Row->Entry.ConcurrencyOverride);
+								}
+								break;
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if (HumAudio->Sound && !HumAudio->IsPlaying())
+		{
+			const float Dur = HumAudio->Sound->GetDuration();
+			const float StartOffset = (Dur > 0.5f && Dur < 1000.0f) ? FMath::FRandRange(0.0f, Dur * 0.75f) : 0.0f;
+			HumAudio->Play(StartOffset);
+		}
+	}
 }
 
 void ANeonLightStrip::Tick(float DeltaTime)

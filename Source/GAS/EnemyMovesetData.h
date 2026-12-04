@@ -71,6 +71,22 @@ struct GAS_API FEnemyMoveRule
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Move|Conditions|Angle", meta = (ClampMin = "0.0", ClampMax = "180.0", UIMin = "0.0", UIMax = "180.0"))
 	float MaxFrontAngle = 180.0f;
 
+	/** 允许目标与自身的最低高度差（Target.Z - Self.Z 厘米，负值代表目标在下方） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Move|Conditions|Vertical")
+	float MinHeightDiff = -300.0f;
+
+	/** 允许目标与自身的最高高度差（Target.Z - Self.Z 厘米，正值代表目标在高台上） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Move|Conditions|Vertical")
+	float MaxHeightDiff = 300.0f;
+
+	/** 是否要求平视直线无遮挡才能出招（近战平砍/远程射击可勾，跃迁扑杀可勾配合抛物线绕障） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Move|Conditions|Sight")
+	bool bRequireLineOfSight = false;
+
+	/** 当平视被矮掩体/管道遮挡时，若头顶抛物线净空畅通则依然允许跳扑越障出招 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Move|Conditions|Sight", meta = (EditCondition = "bRequireLineOfSight"))
+	bool bAllowArcObstacleBypass = false;
+
 	/** 施放该招式所需的自身最低血量比例（0.0 ~ 1.0） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Move|Conditions|Health", meta = (ClampMin = "0.0", ClampMax = "1.0", UIMin = "0.0", UIMax = "1.0"))
 	float MinHealthPercent = 0.0f;
@@ -120,6 +136,10 @@ struct GAS_API FEnemyCombatInfo
 	/** 视线检测是否畅通（ECC_Visibility 单线检测） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Combat Info")
 	bool bHasLineOfSight = false;
+
+	/** 头顶抛物线跃迁净空是否畅通（用于被矮管道/屋檐挡住平视时允许跨层跳扑） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Combat Info")
+	bool bHasArcClearance = false;
 
 	/** 自身是否处于玩家摄像机前方半角视野内 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Combat Info")

@@ -683,7 +683,9 @@ void ATacticalZoneBrush::AddOverheadPipe(const FVector2D& Start2D, const FVector
 	const FVector2D Dir = Delta / Len;
 	const float YawDeg = FMath::RadiansToDegrees(FMath::Atan2(Delta.Y, Delta.X));
 	const float Thick = 62.0f;
-	const float CenterZ = TopZ - Thick * 0.5f;
+	// 保证管底净空 >= 278cm（340 - 62），彻底避免卡住 238cm 高的 Elite_Vanguard
+	const float SafeTopZ = FMath::Max(TopZ, 340.0f);
+	const float CenterZ = SafeTopZ - Thick * 0.5f;
 
 	if (bBrokenDash && bAllowBrokenDashPipes && Len >= 720.0f)
 	{
@@ -696,7 +698,7 @@ void ATacticalZoneBrush::AddOverheadPipe(const FVector2D& Start2D, const FVector
 
 		AddBox(FVector(MidA.X, MidA.Y, CenterZ), FVector(SegLen, WidthCm, Thick), YawDeg, EZonePalette::Blue195, LabelPrefix + TEXT("_PipeA"));
 		AddBox(FVector(MidB.X, MidB.Y, CenterZ), FVector(SegLen, WidthCm, Thick), YawDeg, EZonePalette::Blue195, LabelPrefix + TEXT("_PipeB"));
-		AddBox(FVector(MidGap.X, MidGap.Y, TopZ + 5.0f), FVector(GapLen, 90.0f, 10.0f), YawDeg, EZonePalette::OrangeNoCol, LabelPrefix + TEXT("_DashGapGuide"));
+		AddBox(FVector(MidGap.X, MidGap.Y, SafeTopZ + 5.0f), FVector(GapLen, 90.0f, 10.0f), YawDeg, EZonePalette::OrangeNoCol, LabelPrefix + TEXT("_DashGapGuide"));
 	}
 	else
 	{

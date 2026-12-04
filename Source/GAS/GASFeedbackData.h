@@ -1,0 +1,177 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Engine/DataAsset.h"
+#include "Chaos/ChaosEngineInterface.h"
+#include "GASFeedbackData.generated.h"
+
+class USoundBase;
+class USoundAttenuation;
+class USoundConcurrency;
+class UNiagaraSystem;
+
+/**
+ * 反馈事件类型枚举（声音 + VFX 统一事件表驱动）。
+ */
+UENUM(BlueprintType)
+enum class EGASFeedbackEvent : uint8
+{
+	None				UMETA(DisplayName = "None"),
+	Footstep			UMETA(DisplayName = "Footstep (Surface)"),
+	Land				UMETA(DisplayName = "Land (Surface)"),
+	Impact				UMETA(DisplayName = "Bullet Impact (Surface)"),
+	Dash				UMETA(DisplayName = "Player Dash"),
+	HitMarker_Normal	UMETA(DisplayName = "HitMarker Normal (2D)"),
+	HitMarker_Crit		UMETA(DisplayName = "HitMarker Crit / Weakspot (2D)"),
+	KillConfirm			UMETA(DisplayName = "Kill Confirm (2D)"),
+	PlayerHurt			UMETA(DisplayName = "Player Hurt (2D)"),
+	WeaponFire_Light	UMETA(DisplayName = "Weapon Fire Light"),
+	WeaponFire_Med		UMETA(DisplayName = "Weapon Fire Medium"),
+	WeaponFire_Heavy	UMETA(DisplayName = "Weapon Fire Heavy"),
+	WeaponCharge		UMETA(DisplayName = "Weapon Charge Up"),
+	Explosion			UMETA(DisplayName = "Explosion"),
+	Combat_Warning		UMETA(DisplayName = "Combat Warning / Alarm"),
+	Env_NeonHum			UMETA(DisplayName = "Env Neon Hum Loop"),
+	Env_SteamPipe		UMETA(DisplayName = "Env Steam Pipe Loop"),
+	HeavyDoor			UMETA(DisplayName = "Heavy Door (Stub)"),
+	EnemyRoar			UMETA(DisplayName = "Enemy Roar (Stub)"),
+	WeaponReload		UMETA(DisplayName = "Weapon Reload (Stub)"),
+	SlideLoop			UMETA(DisplayName = "滑铲循环 (Slide Loop)"),
+	WallSlideLoop		UMETA(DisplayName = "贴墙滑行循环 (Wall Slide Loop)")
+};
+
+/**
+ * 单条反馈资产包：支持多音效变体随机、空间衰减、并发控制及可选 Niagara VFX。
+ */
+USTRUCT(BlueprintType)
+struct GAS_API FGASFeedbackEntry
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback|Sound")
+	TArray<TObjectPtr<USoundBase>> SoundVariations;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback|Sound")
+	TObjectPtr<USoundAttenuation> AttenuationOverride = nullptr;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback|Sound")
+	TObjectPtr<USoundConcurrency> ConcurrencyOverride = nullptr;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback|VFX")
+	TObjectPtr<UNiagaraSystem> VFX = nullptr;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback|Tuning", meta = (ClampMin = "0.0", ClampMax = "4.0"))
+	float VolumeMultiplier = 1.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback|Tuning", meta = (ClampMin = "0.2", ClampMax = "3.0"))
+	float PitchMin = 0.95f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback|Tuning", meta = (ClampMin = "0.2", ClampMax = "3.0"))
+	float PitchMax = 1.05f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback|Routing")
+	bool bIs2D = false;
+
+	bool HasValidSound() const
+	{
+		for (const TObjectPtr<USoundBase>& Snd : SoundVariations)
+		{
+			if (Snd != nullptr)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool HasAnyAsset() const
+	{
+		return HasValidSound() || (VFX != nullptr);
+	}
+};
+
+/**
+ * (EventType x EPhysicalSurface) 查询行。
+ */
+USTRUCT(BlueprintType)
+struct GAS_API FGASSurfaceFeedbackRow
+{
+	GENERATED_BODY()
+
+	/** 自动生成的可读行标题（方便在 DA_Feedback_Master 中折叠浏览与搜索） */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Feedback")
+	FString RowTitle;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback")
+	EGASFeedbackEvent EventType = EGASFeedbackEvent::None;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback")
+	TEnumAsByte<EPhysicalSurface> SurfaceType = EPhysicalSurface::SurfaceType_Default;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback")
+	FGASFeedbackEntry Entry;
+
+	/** 该槽位为空时，[FeedbackStub] 提示显示的占位描述（方便策划或补素材时定位） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback|Debug")
+	FString PendingHint;
+};
+
+/**
+ * 全局材质与事件反馈总库 DataAsset（DA_Feedback_Master）。
+ */
+UCLASS(BlueprintType)
+class GAS_API UGASFeedbackLibraryData : public UPrimaryDataAsset
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Feedback", meta = (TitleProperty = "RowTitle"))
+	TArray<FGASSurfaceFeedbackRow> Rows;
+
+	/** 重新生成所有行的可读标题（[OK] Event | Surface 或 [STUB] ...） */
+	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Feedback")
+	void RefreshRowTitles();
+
+	virtual void PostLoad() override;
+#if WITH_EDITOR
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+	virtual void PostEditChangeChainProperty(FPropertyChangedChainEvent& PropertyChangedEvent) override;
+#endif
+
+	/**
+	 * 先精确匹配 (EventType, SurfaceType)；若未找到，再回退到 (EventType, SurfaceType_Default)。
+	 */
+	const FGASSurfaceFeedbackRow* FindRow(
+		EGASFeedbackEvent EventType,
+		EPhysicalSurface SurfaceType,
+		bool& bOutUsedFallback) const
+	{
+		bOutUsedFallback = false;
+		if (EventType == EGASFeedbackEvent::None)
+		{
+			return nullptr;
+		}
+
+		for (const FGASSurfaceFeedbackRow& Row : Rows)
+		{
+			if (Row.EventType == EventType && Row.SurfaceType == SurfaceType)
+			{
+				return &Row;
+			}
+		}
+
+		if (SurfaceType != EPhysicalSurface::SurfaceType_Default)
+		{
+			for (const FGASSurfaceFeedbackRow& Row : Rows)
+			{
+				if (Row.EventType == EventType && Row.SurfaceType == EPhysicalSurface::SurfaceType_Default)
+				{
+					bOutUsedFallback = true;
+					return &Row;
+				}
+			}
+		}
+
+		return nullptr;
+	}
+};

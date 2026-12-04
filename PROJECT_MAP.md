@@ -1,7 +1,8 @@
 # 项目功能与实现总览 (PROJECT_MAP.md)
 
 > **版本**：v1.0 (2026-11 阶段成果归档)  
-> **地位**：本项目唯一真实数据源地图（Single Source of Truth），用于人机协作无缝交接，避免新会话重复扫描与逻辑断链。
+> **地位**：本项目唯一真实数据源地图（Single Source of Truth），用于人机协作无缝交接，避免新会话重复扫描与逻辑断链。  
+> **编辑器自动化双通道**：在线控制走 **UE Editor MCP (`http://localhost:8000/mcp`)**（若编辑器刚重启，需在客户端 MCP 面板点一次刷新重建 Session）；离线批处理脚本统一沉淀在 `Scripts/*.py`（编辑器内 `Tools -> Execute Python Script` 或无头 `-run=pythonscript` 运行）。
 
 ---
 
@@ -28,13 +29,18 @@
 | **AI 状态树大脑** | 现代 StateTree 通用大脑与双脑开关 | `ST_Enemy_Arena` (`STE_EnemyCombatContext` + 3 大 Task) + `AIC_EnemyBase.bUseStateTreeBrain = true` | `/Game/bps/botAI/ST_Enemy_Arena`<br>`/Game/bps/AIC_EnemyBase` | 已启用并全量编译通过 |
 | **AI 战斗导演** | 全场进攻令牌裁判中枢 | `UEnemyCombatDirector` (`UWorldSubsystem`) 自动挂载 + `UEnemyCombatSettings` + 视野优先抢占 + 令牌超时防死锁 + `CanRequestAttackToken` / `TryConsumeEQSCooldown` (1.2s 低频 EQS 锁) | `Source/GAS/EnemyCombatDirector.h/.cpp` | 已编译落地 |
 | **AI 战术 EQS** | 扇形包抄与《光环》豺狼人掩体走位 | `UBotEQSContext_Target` / `Allies` (BvB 阵营兼容) + `CFLF_RunBotTacticalEQS` (防开火打断 + 自动回退) + `CFLF_ShouldCoverBotPeek` + `EEnemyMoveStyle::CoverSkirmish` | `Source/GAS/BotEQSContexts.h/.cpp`<br>`/Game/bps/botAI/EQS/EQS_Bot_Flank`<br>`/Game/bps/botAI/EQS/EQS_Bot_Cover`<br>`/Game/bps/botAI/STT_EnemyPositioning` | Step 4.2 实装完毕 |
-| **精英怪标杆** | 4 招变招精英先锋 (`BP_Bot_Elite_Vanguard`) | 0 行 C++/StateTree 改动；1.35x 体型 + 300HP + `DA_Moveset_Elite`（远距重砸含半血必变招二段上挑 + 中距三连电浆 + 110°~180° 绕背反制横扫）+ `Skirmish` 扇形 EQS | `/Game/bps/BP_Bot_Elite_Vanguard`<br>`/Game/bps/botAI/Movesets/DA_Moveset_Elite`<br>`/Game/bps/botAI/EliteAbilities/GA_Bot_Elite*` | Step 4.3 实装完毕 |
+| **AI 立体机动** | 智能跳跃桥 + 复用 `GA_vault` + 自动扫描器 + 3D 抛物线跳砸 | `ADoomSmartNavLink` (矮障复用玩家 `GA_vault` / 高差断口走抛物线) + `ADoomNavLinkAutoBuilder` (一键扫描高台边缘/断口生成 `AutoNavLinks`) + `UGA_Bot_ArcSlam` (3D 抛物线跨高台跳砸与越障) + `RecastNavMesh.bGenerateNavLinks=True` | `Source/GAS/DoomSmartNavLink.h/.cpp`<br>`Source/GAS/GA_Bot_ArcSlam.h/.cpp`<br>`/Game/bps/levelMap/BP_SmartNavLink`<br>`/Game/bps/levelMap/BP_NavLinkAutoBuilder`<br>`/Game/bps/botAI/EliteAbilities/GA_Bot_EliteArcSlam` | Step 1 实装完毕 |
+| **精英怪标杆** | 4 招变招精英先锋 (`BP_Bot_Elite_Vanguard`) | 0 行 C++/StateTree 改动；1.35x 体型 + 300HP + `DA_Moveset_Elite`（远距 3D 抛物线跳砸含半血必变招二段上挑 + 中距三连电浆 + 110°~180° 绕背反制横扫）+ `Skirmish` 扇形 EQS | `/Game/bps/BP_Bot_Elite_Vanguard`<br>`/Game/bps/botAI/Movesets/DA_Moveset_Elite`<br>`/Game/bps/botAI/EliteAbilities/GA_Bot_EliteArcSlam`<br>`/Game/bps/botAI/EliteAbilities/GA_Bot_Elite*` | 3D 跳砸已升级 |
 | **环境地面** | 湿冷赛博沥青地面 v5 | 88% `Asphalt031` 粗粝基底 + 12% `Asphalt02` 稀疏裂纹破损岛 + 黑曜石镜面水洼 + 霓虹 SSR/Planar 倒影 | `/Game/customMaterials/CleanGround/v5/M_CyberCleanAsphalt_v5`<br>`MI_Ground_RoughAsphalt_v5` | 实机极佳 |
 | **战损贴花** | 立体断崖坑洞与地缝 | `M_Decal_Pothole_v2` (360°断崖法线/阶梯暗影/BumpOffset视差) + `M_Decal_Crack` (地缝裂痕) | `/Game/customMaterials/Decals/M_Decal_Pothole_v2`<br>`/Game/customMaterials/Decals/M_Decal_Crack` | 已完成并保存 |
 | **3D 碎石** | 实体棱角石块与簇群 | 4 种硬切面低模 `SM_CyberRubble_01~04` (18~36面, NoCollision) + 专属双色材质 + 3 级母子簇群 | `/Game/customMaterials/Meshes/Rubble/`<br>`L_cyber_showcase` (`Rubble_Dense_Cluster`, `Rubble_Sparse_Cluster`) | 实机验证通过 |
+| **模块化关卡预制件** | 8 大整体式战术组件 + 6 种巷战箱堆阵型 + 三平面 PBR 一键换装 | `ATacticalPrefabBase` (整体拖拽绝不炸碎；5 大建筑/掩体 + `40cm` 迈步矮箱/`110cm` 翻越箱/6 种巷战箱堆；`M_Prefab_WorldAligned_Master` 世界坐标三平面 UV 无拉伸，支持 `MetricWhitebox <-> CyberRainPBR` 与 `CustomCrateMesh` 归一化替换) | `Source/GAS/TacticalPrefabBase.h/.cpp`<br>`/Game/bps/levelMap/Prefabs/BP_Mod_*` (8 个)<br>`/Game/bps/levelMap/Prefabs/Materials/` (`M_Prefab_WorldAligned_Master` + 3 套 `MI_Prefab_*`) | 已生成并验证通过 |
+| **3波遭遇战与地形沙盘** | 2.5 分钟《硬核亨利》天台 3 波剧本 + 起伏坡谷规划底盘 | `setup_rooftop1_encounter.py` (9 刷怪点 + 3 波 22 怪：`BP_EncounterManager` 滚动增援) + `build_terraced_sandbox_blueprint.py` (生成 44m×38m 多级坡谷、中央 -40cm 暗沟、330cm 断峡、9 处规划标注框、雨夜光影与预接波次；已修复 UE5.8 Python `Rotator(roll, pitch, yaw)` 倒置/侧翻问题) | `Scripts/setup_rooftop1_encounter.py`<br>`Scripts/build_terraced_sandbox_blueprint.py`<br>`/Game/maps/testMap/t_起伏坡谷_摆件底盘` | 已生成并验证通过 |
+| **一键收尾与预制件拆散** | 全图 `BP_SmartNavLink` + 海拔分层刷怪 + `BP_Mod_*` 单件拆散还原 | `finalize_level_ai_and_waves.py` (清标注 + 扫 `BP_SmartNavLink` + NavMesh 3D 分层自动布波) + `bake_selected_prefabs.py` (选中 `BP_Mod_*` 原地拆散为独立 `StaticMeshActor` 精修或一键还原，支持 `Ctrl+Z`) | `Scripts/finalize_level_ai_and_waves.py`<br>`Scripts/bake_selected_prefabs.py`<br>`LEVEL_TOOLING_STAGE_REPORT.md`<br>`GEMINI_WEB_SYNC_SNAPSHOT.md` | 干跑往返验证完毕 |
 | **武器轮盘中枢** | 动态数据驱动切枪轮盘 | 常驻 `bp_playerController` 托管 + 虚拟光标累加 + `CFLF_CalculateRadialSector` + 战斗边界保护 | `/Game/Core/UI/WeaponWheel/W_WeaponWheel_4Slot`<br>`/Game/Core/UI/WeaponWheel/W_WeaponWheelSlot` | 现役 4 槽轮盘已就绪 |
 | **摄像机震屏矩阵** | 四阶动态相机反馈系统 | `CameraShakeBase` + `WaveOscillator` (FOV变焦) / `PerlinNoise` (射击/落地/爆炸)；BPI 统一解耦派发 | `/Game/Core/Feedback/cameraShake/`<br>`CS_DashFOV` (变焦)<br>`CS_Fire` (射击)<br>`CS_LandImpact` (落地)<br>`CS_Explosion` (范围爆炸) | 现役 4 大资产已就绪 |
 | **屏幕视觉反馈** | 冲刺风线与受击红光 HUD | `W_ScreenFeedback` 屏幕控件由 `bp_playerController` 托管；动态材质实例 `MI_UI_SpeedLines` (径向高光风线) 与 `MI_UI_DamageVignette` (受击红光暗角) + Tick 平滑插值衰减 | `/Game/Core/UI/screenFeedBack/W_ScreenFeedback`<br>`MI_UI_SpeedLines`<br>`MI_UI_DamageVignette` | 实机闭环落地 |
+| **音频导演与动态反馈** | 多轨自适应配乐 + 物理材质反馈总库 | **Stage 1**：`UGASAudioSubsystem` + `UGASAudioSettings` (`Config/DefaultGame.ini`) + `MSS_AdaptiveMusic` / `MSS_Ambience_Wind` (`BP_EncounterManager` / `W_WeaponWheel_4Slot`)；<br>**Stage 2A**：`UGASFeedbackLibraryData` (`DA_Feedback_Master`) 统一 `(Event × PhysicalSurface)` 反馈驱动 + 4 物理材质 (`Concrete/Metal/Water/EnemyArmor`) + 21 个预洗 48kHz SFX + 受伤/击杀/落地/冲刺/爆炸 Ducking/霓虹嗡鸣 C++ 挂载点 + `[FeedbackStub]` 占位提示 + `gas.sfx` / `gas.audio.stubs` 指令 | `Source/GAS/GASAudioSubsystem.h/.cpp`<br>`Source/GAS/GASFeedbackData.h`<br>`Scripts/preprocess_raw_sfx.py`<br>`Scripts/setup_audio_stage1.py`<br>`Scripts/setup_audio_stage2a.py`<br>`/Game/Core/Audio/`<br>`/Game/Core/Physics/Materials/`<br>`Config/DefaultEngine.ini`<br>`Config/DefaultGame.ini` | Stage 1 已实装验证；Stage 2A C++ 已编译并热重载，待编辑器跑 `setup_audio_stage2a.py` 导入 21 SFX 与生成 `DA_Feedback_Master` |
 
 ---
 
@@ -174,9 +180,10 @@ flowchart TD
 | **战斗与技能**<br>`FPSAnimFunctionLibrary_Combat.cpp` | **`CFLF_StepSpringRecoil`** | 控制器视角后坐力步进解算，带自动回正与玩家主动下拉压枪抵消防对抗保护 | 视角开火 / `KickInterpSpeed`, `RecoverySpeed` | 现役核心 |
 | **AI 感知与姿态**<br>`FPSAnimFunctionLibrary_AI.cpp` | **`CFLF_CheckAimAndLineOfSight`** | 眼部到胸部射线 (`ECC_Visibility`) + 水平点积前向夹角判定 | AI 射击前置 / `MaxAngleDegrees` (允许瞄准夹角) | 现役核心 |
 | **AI 感知与姿态**<br>`FPSAnimFunctionLibrary_AI.cpp` | **`CFLF_EvaluateCombatStance`** | 忽略 Z 轴 2D 距离 + 施密特双阈值迟滞（Engage vs Disengage）防频繁踱步 | AI 移动状态机 / `EngageRange`, `DisengageRange` | 现役核心 |
-| **AI 感知与姿态**<br>`FPSAnimFunctionLibrary_AI.cpp` | **`CFLF_GetEnemyCombatInfo`** | 聚合水平 2D 距离 + 高低差 + 水平前向夹角 (0°~180°) + 视线检测 + 玩家摄像机视锥判定 + ASC 血量比 | AI 每帧态势采集 / `PlayerViewHalfAngleDeg` | 现役核心 |
-| **AI 决策与招式**<br>`FPSAnimFunctionLibrary_AI.cpp` | **`CFLF_PickBestEnemyMove`** | 遍历招式表匹配距离/夹角/血量/独立冷却及 ASC 标签白名单/黑名单，加权随机输出合法招式 | AI 攻击决策 / 招式数据资产 `UEnemyMovesetData` | 现役核心 |
+| **AI 感知与姿态**<br>`FPSAnimFunctionLibrary_AI.cpp` | **`CFLF_GetEnemyCombatInfo`** | 聚合水平 2D 距离 + 高低差 + 水平前向夹角 (0°~180°) + 视线检测 + 头顶抛物线净空检测 (`bHasArcClearance`) + 玩家摄像机视锥判定 + ASC 血量比 | AI 每帧态势采集 / `PlayerViewHalfAngleDeg` | 现役核心 |
+| **AI 决策与招式**<br>`FPSAnimFunctionLibrary_AI.cpp` | **`CFLF_PickBestEnemyMove`** | 遍历招式表匹配距离/夹角/高低差 (`Min/MaxHeightDiff`)/视线与抛物线越障/血量/独立冷却及 ASC 标签白黑名单，加权随机输出合法招式 | AI 攻击决策 / 招式数据资产 `UEnemyMovesetData` | 现役核心 |
 | **AI 索敌与阵营**<br>`FPSAnimFunctionLibrary_AI.cpp` | **`CFLF_FindNearestHostileTarget`** | 扫描世界活体 Pawn，基于阵营互斥标签比对与可选射线检测，输出最近敌对目标（解锁 Bot vs Bot） | AI 动态索敌 / `MaxSearchRadius`, `bRequireLineOfSight` | 现役核心 |
+| **AI 抛物线跃迁**<br>`FPSAnimFunctionLibrary_AI.cpp` | **`CFLF_CalculateArcLaunchVelocity`**<br>**`CFLF_LaunchCharacterArcToLocation`** | 闭式物理运动学求解弧顶与飞行时间，结合 `ADoomBaseCharacter::ExecuteBallisticArcLaunch` 临时关闭空中制动摩擦精准跨高台/断口跃迁 | `ADoomSmartNavLink` / `UGA_Bot_ArcSlam` / 独立跳跃调用 | 现役核心 |
 | **AI 战术 EQS**<br>`BotEQSContexts.cpp` | **`CFLF_RunBotTacticalEQS`** | 1.2s 硬冷却锁 + 异步 `RandomBest25Pct` 执行 + 回调防攻击/硬直打断 + 主/副 EQS 自动回退 (`Cover -> Flank`) | `STT_EnemyPositioning` / `AcceptanceRadius`, `CooldownSeconds` | 现役核心 |
 | **AI 战术 EQS**<br>`BotEQSContexts.cpp` | **`CFLF_ShouldCoverBotPeek`** | 联合 `CanRequestAttackToken` 与招式冷却状态判定《光环》豺狼人 (`CoverSkirmish`) 探头找枪线或缩回掩体 | `STT_EnemyPositioning` / `TokenType` | 现役核心 |
 | **UI 与特效**<br>`FPSAnimFunctionLibrary_UI.cpp` | **`CFLF_CalculateRadialSector`** | 虚拟光标死区截断 + $\text{Atan2}(X, -Y)$ 12点钟对齐顺时针角度 + 半扇区偏置居中整除 | `W_weaponWheel_v2` / `NumSectors` (默认8), `DeadZone` (默认35.0) | 现役核心 |
@@ -212,7 +219,15 @@ flowchart TD
 | **19** | `BPI_BotConfig::IF_GetBotCooldownMap` | `() -> TMap<FGameplayTag, float>` | 解耦接口；只读拉取当前各招式冷却时间字典 |
 | **20** | `BPI_BotConfig::IF_RecordBotMoveUsed` | `(FGameplayTag, float) -> void` | 解耦接口；Bot 内部更新招式使用时间戳，避免值拷贝写回失效 |
 | **21** | `CFLF_FindNearestHostileTarget` | `(AActor*, float, bool) -> AActor*` | 纯函数索敌；扫描周围最近活体敌对 Pawn（解锁 Bot vs Bot） |
-| **22** | 最小自定义碰撞通道 (`DefaultEngine.ini`) | `Projectile` (Obj/Block), `EnemyWeakspot` (Trace/Ignore), `Pickup` (Obj/Ignore) | 隔离弹道、弱点射线与掉落物碰撞，避免死怪物理核心/掉落物阻挡弹道 |
+| **22** | `CFLF_LaunchCharacterArcToLocation` | `(ACharacter*, FVector, float, float, bool, bool, FVector&, float&) -> bool` | 闭式抛物线物理求解并关闭空中制动摩擦精准发射（供 `ADoomSmartNavLink` 与 `UGA_Bot_ArcSlam` 复用） |
+| **23** | 最小自定义碰撞通道 (`DefaultEngine.ini`) | `Projectile` (Obj/Block), `EnemyWeakspot` (Trace/Ignore), `Pickup` (Obj/Ignore) | 隔离弹道、弱点射线与掉落物碰撞，避免死怪物理核心/掉落物阻挡弹道 |
+| **24** | `UGASAudioSubsystem::SetMusicState` / `PlayMusicTrackById` | `(EGASMusicState, float)` / `(FName, EGASMusicState, float)` | 驱动垂直分层配乐状态 (`Explore/Combat/Elite/Victory`) 或跨曲目双轨交叉淡变 |
+| **25** | `UGASAudioSubsystem::SetMusicMuffled` / `PlayAmbienceBed` | `(bool, FName)` / `(USoundBase*, float, float)` | 按原因栈 (`WeaponWheel`/`LowHealth`) 开关低通压闷，或驱动 2D 全局雨夜环境底床 |
+| **26** | `MSS_AdaptiveMusic` MetaSound 输入契约 | `Wave_Bass/Drums/Other/Lead` (`WaveAsset`), `BassGain/DrumsGain/OtherGain/LeadGain` (`Float`), `LowPassCutoffHz` (`Float`), `FadeTimeSec` (`Float`) | `UGASAudioSubsystem` 与编辑器 MetaSound 资产间的参数通信规范（见 `GASAudioParamNames`） |
+| **27** | `UGASAudioSubsystem::NotifyEncounterWaveStarted` / `NotifyEncounterCleared` | `(int32, int32)` / `()` | 单节点遭遇战配乐调度：普通波次切 `Combat`，最终波自动交叉淡变切 `ClimaxTrackId` (`Track_Combat`) + `Elite`，清场切 `Victory` |
+| **28** | CS 风格音频调试控制台指令 (`gas.*`) | `gas.music` / `gas.track` / `gas.muffle` / `gas.ambience` / `gas.sfx` / `gas.audio.stubs` / `gas.audio.status` / `gas.audio.help` | PIE 下按 `~` 一键测试分层切态、跨曲淡变、轮盘压闷、风声音量、材质反馈与缺省 Stub 提示开关 |
+| **29** | `UGASFeedbackLibraryData` (`DA_Feedback_Master`) | `(EGASFeedbackEvent × EPhysicalSurface)` 查询表（含 `TitleProperty=RowTitle` 自动生成可读行标题）；Exact 匹配失败后自动回退 `SurfaceType_Default`；空槽位打印 `[FeedbackStub]` | 统一收纳声音变体数组、衰减/并发 Preset 与可选 Niagara VFX；新增 `Concrete/Metal/Water/EnemyArmor` 4 个物理表面 (`DefaultEngine.ini`) |
+| **30** | `UGASAudioSubsystem` Stage 2A 玩法与持续循环接口 | `PlaySurfaceFeedback` / `TriggerActorFootstep` / `StartManagedLoop` / `StopManagedLoop` / `UpdateManagedLoopSurface` / `NotifyCombatHit` / `NotifyCombatKill` / `TriggerMusicDuck` | 托管滑铲/滑墙连续循环音防叠音与材质切换；`ADoomBaseCharacter::Tick` 自动距离驱动脚步声（滑铲/腾空自动抑制）；仅对玩家触发 HitMarker/KillConfirm |
 
 ---
 
@@ -230,7 +245,14 @@ flowchart TD
      - 四阶震感矩阵（`CS_DashFOV`, `CS_Fire`, `CS_LandImpact`, `CS_Explosion`）配置完成；
      - 屏幕后处理控件 `W_ScreenFeedback`（风线 `MI_UI_SpeedLines` + 受击红光 `MI_UI_DamageVignette`）完成集成与 Tick 衰减；
      - `BPI_playerUI` 三大统一反馈接口（震屏、风线、受击红光）全面打通。
-2. **下一步施工核心 (Phase 3~5 武器轮盘接入与打磨)**：
-   - **Phase 3**：复制老项目切片贴图至 `/Game/Core/UI/WeaponWheel/Textures/`，搭建 `W_WeaponWheelSlot` 子控件与 `W_weaponWheel_v2` 主轮盘蓝图；
-   - **Phase 4**：在 `bp_playerController` 中完成常驻实例创建、`BPI_PlayerUI` 实现与 `OnCharacterDeath` 死亡兜底；在 `BP_PlayerCharacter` 中分流 `IA_Look` 与 `IA_selector`；
-   - **Phase 5**：实机 PIE 跑测，验证 120 FPS 子弹时间切枪手感、防走火拦截与空槽保护。
+   - **音频系统 Stage 1 & Stage 2A（C++ 与离线管线完成）**：
+     - Stage 1 垂直分层自适应配乐（`MSS_AdaptiveMusic`）、风声底床（`MSS_Ambience_Wind`）、`BP_EncounterManager` / `W_WeaponWheel_4Slot` 与 `gas.*` 控制台调试指令已闭环实装；
+     - Stage 2A 离线预洗脚本 `Scripts/preprocess_raw_sfx.py` 已输出 21 个 48kHz 16-bit PCM WAV 至 `rawAssets/_processed/`，`UGASFeedbackLibraryData`、材质反馈/受击/击杀/落地/冲刺/霓虹嗡鸣/配乐 Ducking 与 `[FeedbackStub]` 已写入 C++ 并完成编译（`Build.bat GASEditor` 退出码 `0`）；待在 UE 编辑器中运行 `Scripts/setup_audio_stage2a.py` 完成资产导入与 `DA_Feedback_Master` 装配。
+   - **场景、AI 立体机动与模块化关卡工具链全部收尾交付 (`LEVEL_TOOLING_STAGE_REPORT.md`)**：
+     - `BP_SmartNavLink`（矮障复用 `GA_vault` + 高差抛物线）与 `BP_NavLinkAutoBuilder`（一键扫桥）+ `GA_Bot_EliteArcSlam`（3D 抛物线跳砸）+ 架空管净空防卡死；
+     - 8 大整体式 `BP_Mod_*` 战术预制件 + 6 种巷战箱堆 + 世界坐标三平面无拉伸 PBR（`M_Prefab_WorldAligned_Master`）；
+     - 通用一键收尾工具 `Scripts/finalize_level_ai_and_waves.py`（清规划框 + 全图扫 `BP_SmartNavLink` + 按高/中/低海拔权重自动生成 3 波遭遇战），已在 `t_起伏坡谷_摆件底盘` 与 `t_回字型1` 跨图干跑验证通过。
+2. **下一步施工可选方向 (Next Stage Options)**：
+   - **方向 A（战斗推进与爽感）**：利用 `BP_EnergyGate` + `BP_EncounterManager.TargetGates` 串联多区域破门决战 + 补齐受击/击杀音效、Hitstop 与 Boss 原型；
+   - **方向 B（武器轮盘 Phase 3~5 与新枪械）**：完成 `W_weaponWheel_v2` 切枪闭环与副武器扩充；
+   - **方向 C（`Landscape` Sculpt 户外顺滑峡谷实战图）**：用 `63×63 (2×2)` Landscape Sculpt + `BP_Mod_*` + `finalize_level_ai_and_waves.py` 验证纯户外起伏地形闭环。

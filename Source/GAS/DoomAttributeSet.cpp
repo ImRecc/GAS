@@ -1,5 +1,7 @@
 #include "DoomAttributeSet.h"
 #include "DoomBaseCharacter.h"
+#include "GASAudioSubsystem.h"
+#include "GameFramework/Pawn.h"
 #include "GameplayEffectExtension.h"
 #include "GameplayTagsModule.h"
 #include "AbilitySystemBlueprintLibrary.h"
@@ -54,18 +56,43 @@ void UDoomAttributeSet::PostGameplayEffectExecute(const FGameplayEffectModCallba
 				UAbilitySystemBlueprintLibrary::SendGameplayEventToActor(OwningActor, DeathTag, Payload);
 
 				// 直接调用 Character 的死亡实现事件，省去蓝图监听 GameplayEvent 的繁琐
+				AActor* Killer = Payload.Instigator ? const_cast<AActor*>(Payload.Instigator.Get()) : nullptr;
 				if (ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(OwningActor))
 				{
+					const bool bWasAlreadyDead = DoomChar->bIsDead;
 					DoomChar->bIsDead = true;
-					AActor* Killer = Payload.Instigator ? const_cast<AActor*>(Payload.Instigator.Get()) : nullptr;
 					DoomChar->OnCharacterDeath(Killer);
 					DoomChar->OnCharacterDied.Broadcast(DoomChar, Killer);
+
+					if (!bWasAlreadyDead)
+					{
+						if (UGASAudioSubsystem* AudioSub = OwningActor->GetWorld() ? OwningActor->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+						{
+							AudioSub->NotifyCombatKill(Killer, OwningActor);
+							AudioSub->StopAllManagedLoopsForActor(OwningActor, 0.1f);
+						}
+					}
 				}
 
 				// 将 State.Dead 挂载到 ASC 上作为物理门锁标签
 				if (UAbilitySystemComponent* ASC = OwningActor->FindComponentByClass<UAbilitySystemComponent>())
 				{
 					ASC->AddLooseGameplayTag(DeathTag);
+				}
+			}
+		}
+
+		// 玩家低血量压闷联动（< 30% HP 压低音乐低通，回血后自动恢复）
+		if (APawn* OwningPawn = Cast<APawn>(GetOwningActor()))
+		{
+			if (OwningPawn->IsPlayerControlled())
+			{
+				if (UGASAudioSubsystem* AudioSub = OwningPawn->GetWorld() ? OwningPawn->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+				{
+					const float MaxHp = FMath::Max(1.0f, GetMaxHealth());
+					const float CurHp = GetHealth();
+					const bool bLowHealth = (CurHp > 0.0f) && ((CurHp / MaxHp) < 0.30f);
+					AudioSub->SetMusicMuffled(bLowHealth, FName(TEXT("LowHealth")));
 				}
 			}
 		}

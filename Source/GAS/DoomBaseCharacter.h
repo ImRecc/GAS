@@ -49,9 +49,33 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "GAS|Dash")
 	void ResetDashRechargeTimer();
 
+	/** 执行无空中摩擦的抛物线起跳（用于 AI 跨高低差跳跃或 3D 跳砸，落地或超时自动恢复原移动参数） */
+	UFUNCTION(BlueprintCallable, Category = "GAS|Movement")
+	void ExecuteBallisticArcLaunch(FVector LaunchVelocity, float ExpectedDurationSeconds = 0.8f);
+
+	/** 恢复抛物线起跳前保存的空中阻尼与摩擦参数 */
+	UFUNCTION(BlueprintCallable, Category = "GAS|Movement")
+	void RestoreBallisticMovementParams();
+
 	/** 单格冲刺充能所需时长（秒），默认 1.4s（对齐 Doom Eternal 节奏） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Dash", meta = (ClampMin = "0.1", UIMin = "0.1"))
 	float DashRechargeInterval = 1.4f;
+
+	/** 是否开启按地面移动距离自动触发脚步声（与滑铲/贴墙滑行自动互斥） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep")
+	bool bEnableAutoFootsteps = true;
+
+	/** 是否仅对玩家控制角色启用自动距离脚步声（杂兵/AI 建议关闭以免同屏噪杂） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep")
+	bool bAutoFootstepsPlayerOnly = true;
+
+	/** 每一步之间的地面移动步幅（厘米）；值越小步频越密 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep", meta = (ClampMin = "40.0", UIMin = "80.0", UIMax = "500.0"))
+	float FootstepStrideDistanceCm = 240.0f;
+
+	/** 触发自动脚步声的最小水平速度阈值（厘米/秒） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep", meta = (ClampMin = "10.0", UIMin = "40.0", UIMax = "400.0"))
+	float MinFootstepSpeedCmPerSec = 110.0f;
 
 	/** 冲刺充能完成一格时的蓝图回调事件（可用于播放音效或轻微 UI 脉冲） */
 	UFUNCTION(BlueprintImplementableEvent, Category = "GAS|Dash")
@@ -107,6 +131,7 @@ public:
 protected:
 	virtual void PossessedBy(AController* NewController) override;
 	virtual void BeginPlay() override;
+	virtual void Tick(float DeltaTime) override;
 	virtual void Landed(const FHitResult& Hit) override;
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
@@ -138,4 +163,13 @@ protected:
 
 	/** 充能周期到达的处理函数 */
 	void HandleDashRechargeTick();
+
+	/** 抛物线起跳期间暂存原始空中制动参数，防止 AI 空中无输入时减速跌落 */
+	bool bIsInBallisticArc = false;
+	float SavedBrakingDecelFalling = 0.0f;
+	float SavedFallingLateralFriction = 0.0f;
+	FTimerHandle BallisticArcRestoreTimerHandle;
+
+	/** 自动脚步累计移动距离（厘米） */
+	float AccumulatedFootstepDistanceCm = 0.0f;
 };

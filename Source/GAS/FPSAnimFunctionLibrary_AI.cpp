@@ -4,9 +4,12 @@
 #include "CollisionQueryParams.h"
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Engine/HitResult.h"
+#include "DrawDebugHelpers.h"
 #include "AbilitySystemInterface.h"
 #include "AbilitySystemComponent.h"
 #include "AbilitySystemBlueprintLibrary.h"
@@ -211,6 +214,27 @@ FEnemyCombatInfo UFPSAnimFunctionLibrary::CFLF_GetEnemyCombatInfo(
 
 	OutInfo.bHasLineOfSight = (!bHit || HitResult.GetActor() == TargetActor);
 
+	// 4b. 头顶抛物线净空检测（两段射线：起跳肩高 -> 弧顶 -> 目标上方），解决低矮管道/屋檐卡视线不出招
+	if (OutInfo.bHasLineOfSight)
+	{
+		OutInfo.bHasArcClearance = true;
+	}
+	else
+	{
+		FVector ApexLoc = (EnemyLoc + TargetLoc) * 0.5f;
+		ApexLoc.Z = FMath::Max(EnemyLoc.Z, TargetLoc.Z) + FMath::Max(165.0f, 100.0f + 0.12f * OutInfo.Distance2D);
+
+		FCollisionQueryParams ArcTraceParams(TEXT("CombatInfo_ArcClearance"), false, EnemyActor);
+		ArcTraceParams.AddIgnoredActor(EnemyActor);
+		ArcTraceParams.AddIgnoredActor(TargetActor);
+
+		FHitResult ArcHit1;
+		FHitResult ArcHit2;
+		const bool bHit1 = World->LineTraceSingleByChannel(ArcHit1, EnemyLoc + FVector(0.0f, 0.0f, 60.0f), ApexLoc, ECC_Visibility, ArcTraceParams);
+		const bool bHit2 = !bHit1 && World->LineTraceSingleByChannel(ArcHit2, ApexLoc, TargetLoc + FVector(0.0f, 0.0f, 50.0f), ECC_Visibility, ArcTraceParams);
+		OutInfo.bHasArcClearance = (!bHit1 && !bHit2);
+	}
+
 	// 5. 自身是否处于玩家摄像机前方半角视野内 (bInPlayerView)
 	FVector CamLoc = TargetLoc;
 	FVector CamForward = TargetActor->GetActorForwardVector();
@@ -294,6 +318,22 @@ bool UFPSAnimFunctionLibrary::CFLF_PickBestEnemyMove(
 		if (CombatInfo.AngleToTarget < Rule.MinFrontAngle || CombatInfo.AngleToTarget > Rule.MaxFrontAngle)
 		{
 			continue;
+		}
+
+		// 2b. 高低差区间校验 (Target.Z - Self.Z)
+		if (CombatInfo.HeightDiff < Rule.MinHeightDiff || CombatInfo.HeightDiff > Rule.MaxHeightDiff)
+		{
+			continue;
+		}
+
+		// 2c. 视线或抛物线越障净空校验
+		if (Rule.bRequireLineOfSight)
+		{
+			const bool bClearSight = CombatInfo.bHasLineOfSight || (Rule.bAllowArcObstacleBypass && CombatInfo.bHasArcClearance);
+			if (!bClearSight)
+			{
+				continue;
+			}
 		}
 
 		// 3. 自身血量比例阶段校验
@@ -504,4 +544,156 @@ AActor* UFPSAnimFunctionLibrary::CFLF_FindNearestHostileTarget(
 	}
 
 	return BestTarget;
+}
+
+// ----------------------------------------------------------------------------
+// 闭式物理抛物线跃迁速度解算 (CFLF_CalculateArcLaunchVelocity)
+// ----------------------------------------------------------------------------
+bool UFPSAnimFunctionLibrary::CFLF_CalculateArcLaunchVelocity(
+	const ACharacter* Character,
+	FVector StartLocation,
+	FVector TargetLocation,
+	float MinApexClearanceCm,
+	float MaxLaunchSpeed,
+	FVector& OutLaunchVelocity,
+	float& OutFlightTimeSeconds)
+{
+	OutLaunchVelocity = FVector::ZeroVector;
+	OutFlightTimeSeconds = 0.0f;
+
+	if (StartLocation.IsNearlyZero())
+	{
+		if (!Character)
+		{
+			return false;
+		}
+		StartLocation = Character->GetActorLocation();
+	}
+
+	if (TargetLocation.IsNearlyZero())
+	{
+		return false;
+	}
+
+	float GravityMag = 980.0f;
+	if (Character && Character->GetCharacterMovement())
+	{
+		GravityMag = FMath::Max(200.0f, -Character->GetCharacterMovement()->GetGravityZ());
+	}
+
+	const FVector Delta = TargetLocation - StartLocation;
+	const FVector DeltaXY(Delta.X, Delta.Y, 0.0f);
+	const float Dist2D = DeltaXY.Size();
+
+	// 上跳或跨断口需要足够的顶点裕量以越过边缘；下跳只需小幅起跳避免挂边
+	float ApexZ = FMath::Max(StartLocation.Z, TargetLocation.Z);
+	if (TargetLocation.Z >= StartLocation.Z - 40.0f)
+	{
+		const float DynamicClearance = FMath::Max(MinApexClearanceCm, 75.0f + 0.10f * Dist2D);
+		ApexZ += DynamicClearance;
+	}
+	else
+	{
+		ApexZ += FMath::Max(55.0f, MinApexClearanceCm * 0.45f);
+	}
+
+	const float RiseHeight = FMath::Max(10.0f, ApexZ - StartLocation.Z);
+	const float FallHeight = FMath::Max(10.0f, ApexZ - TargetLocation.Z);
+
+	const float Vz = FMath::Sqrt(2.0f * GravityMag * RiseHeight);
+	const float TimeUp = Vz / GravityMag;
+	const float TimeDown = FMath::Sqrt((2.0f * FallHeight) / GravityMag);
+
+	OutFlightTimeSeconds = FMath::Max(0.15f, TimeUp + TimeDown);
+	const FVector VelXY = DeltaXY / OutFlightTimeSeconds;
+	OutLaunchVelocity = FVector(VelXY.X, VelXY.Y, Vz);
+
+	if (MaxLaunchSpeed > 0.0f && OutLaunchVelocity.Size() > MaxLaunchSpeed)
+	{
+		OutLaunchVelocity = OutLaunchVelocity.GetSafeNormal() * MaxLaunchSpeed;
+		return false;
+	}
+
+	return true;
+}
+
+// ----------------------------------------------------------------------------
+// 无空中摩擦抛物线跃迁发射执行器 (CFLF_LaunchCharacterArcToLocation)
+// ----------------------------------------------------------------------------
+bool UFPSAnimFunctionLibrary::CFLF_LaunchCharacterArcToLocation(
+	ACharacter* Character,
+	FVector TargetLocation,
+	float MinApexClearanceCm,
+	float MaxLaunchSpeed,
+	bool bFaceTargetYaw,
+	bool bDrawDebugArc,
+	FVector& OutLaunchVelocity,
+	float& OutFlightTimeSeconds)
+{
+	OutLaunchVelocity = FVector::ZeroVector;
+	OutFlightTimeSeconds = 0.0f;
+
+	if (!Character)
+	{
+		return false;
+	}
+
+	const FVector StartLocation = Character->GetActorLocation();
+	const bool bWithinLimit = CFLF_CalculateArcLaunchVelocity(
+		Character,
+		StartLocation,
+		TargetLocation,
+		MinApexClearanceCm,
+		MaxLaunchSpeed,
+		OutLaunchVelocity,
+		OutFlightTimeSeconds
+	);
+
+	if (OutLaunchVelocity.IsNearlyZero())
+	{
+		return false;
+	}
+
+	if (bFaceTargetYaw)
+	{
+		const FVector Delta2D = FVector(TargetLocation.X - StartLocation.X, TargetLocation.Y - StartLocation.Y, 0.0f);
+		if (!Delta2D.IsNearlyZero(1.0f))
+		{
+			Character->SetActorRotation(FRotator(0.0f, Delta2D.Rotation().Yaw, 0.0f));
+		}
+	}
+
+	if (ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Character))
+	{
+		DoomChar->ExecuteBallisticArcLaunch(OutLaunchVelocity, OutFlightTimeSeconds);
+	}
+	else
+	{
+		Character->LaunchCharacter(OutLaunchVelocity, true, true);
+	}
+
+	if (bDrawDebugArc)
+	{
+		if (UWorld* World = Character->GetWorld())
+		{
+			float GravityMag = 980.0f;
+			if (const UCharacterMovementComponent* CMC = Character->GetCharacterMovement())
+			{
+				GravityMag = FMath::Max(200.0f, -CMC->GetGravityZ());
+			}
+
+			constexpr int32 Segments = 12;
+			FVector PrevPt = StartLocation;
+			for (int32 i = 1; i <= Segments; ++i)
+			{
+				const float T = OutFlightTimeSeconds * (static_cast<float>(i) / static_cast<float>(Segments));
+				const FVector NextPt = StartLocation + OutLaunchVelocity * T + FVector(0.0f, 0.0f, -0.5f * GravityMag * T * T);
+				DrawDebugLine(World, PrevPt, NextPt, FColor::Cyan, false, 1.4f, 0, 3.0f);
+				PrevPt = NextPt;
+			}
+			DrawDebugSphere(World, TargetLocation, 28.0f, 8, FColor::Cyan, false, 1.4f, 0, 2.0f);
+		}
+	}
+
+	return bWithinLimit;
 }
