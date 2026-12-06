@@ -229,6 +229,29 @@ public:
 	);
 
 	/**
+	 * 龙息霰弹 9 丸固定环形散射射线（1中心 + 3内圈 + 5外圈，带微随机抖动）
+	 * 自动过滤友军、按命中敌对 Actor 聚合总伤害后单次调用 CFLF_ApplyDamageToTarget，
+	 * 避免同帧重复触发 9 次 GE 与 HitMarker，并输出全部落点坐标、法线及弱点标记。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat", meta = (WorldContext = "WorldContextObject", DisplayName = "CFLF_FireShotgunPatternTraces", Keywords = "Shotgun DragonBreath Pellet Pattern Trace Spread Damage CFLF", Range = "2200.0", SpreadHalfAngleDeg = "6.5", PelletDamage = "14.0", WeakspotMultiplier = "1.5", JitterDegrees = "1.5", bDrawDebug = "false"))
+	static int32 CFLF_FireShotgunPatternTraces(
+		const UObject* WorldContextObject,
+		AActor* InstigatorActor,
+		AActor* IgnoreWeaponActor,
+		FVector TraceStart,
+		FVector AimDirection,
+		float Range,
+		float SpreadHalfAngleDeg,
+		float PelletDamage,
+		float WeakspotMultiplier,
+		float JitterDegrees,
+		bool bDrawDebug,
+		TArray<FVector>& OutHitLocations,
+		TArray<FVector>& OutHitNormals,
+		bool& bOutHitAnyWeakspot
+	);
+
+	/**
 	 * 控制器后坐力单帧步进解算（带自动回正与玩家压枪防对抗保护）
 	 * - 开火时：外部向 TargetRecoilOffset 累加 (RandomYaw, KickPitch)，再由本函数每帧平滑施加上抬与回正。
 	 * - 防抢鼠标：当玩家主动下拉鼠标（PlayerLookPitchInput > 0）时，自动抵消等量待回正角。

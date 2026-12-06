@@ -1,16 +1,18 @@
 """
 UE 5.8 武器右键 Overdrive 视觉特效脚本 (setup_br80_overdrive_vfx.py)
 
-包含两部分（均不破坏现有 PBR、微金属细节与蓝色散热窗射速/过载呼吸发光）：
-A. 枪身电弧边缘附魔升级（M_HeavyAuto_WeaponMaster + tripo_material_...）：
-   - 新增开关 EnableOverdriveArc（默认 1.0；设为 0.0 即一键关闭，免重编译）
-   - 新增动态驱动参数 OverdriveArcAlpha（默认 0.0，由蓝图 Timeline 0->1 驱动）
-   - 仅在窄 Fresnel(5.0) 轮廓边缘叠加双层反向 Panner 滚动噪波（SmoothStep 抠出极细高压电弧丝）
-   - 通过 Add 叠接入 MP_EMISSIVE_COLOR
-B. 枪口双全息加速环资产（统一放在 /Game/customMaterials/weapon_heavyAuto/）：
-   - 新建母材质 M_OverdriveHoloRing（Additive + Unlit + TwoSided，极坐标分段圆环 + 扫描线 + 着色器自转）
-   - 新建材质实例 MI_OverdriveHoloRing_Inner（内环正向快转，12 细密刻度）
-   - 新建材质实例 MI_OverdriveHoloRing_Outer（外环反向慢转，4 分段准星框）
+重构版（已移除枪口双全息环，保留并细化枪身电弧与裂纹层级，独立调参互不干扰）：
+1. 收紧散热窗抠图阈值（VentMaskMin=0.055, VentMaskMax=0.16），避免高射速下暗部冷色调缝隙误发光。
+2. 枪身电弧边缘附魔（OverdriveArc 组）：
+   - 开关 EnableOverdriveArc（默认 1.0；设为 0.0 即一键关闭）与动态渐变 OverdriveArcAlpha（默认 0.0）。
+   - Layer A — 极细高对比稀疏深电蓝弧丝（OverdriveArc*）：
+     以 VertexNormalWS 驱动宏观 Fresnel(4.0) 轮廓遮罩，并用 1 - SmoothStep(0, LineWidth, Abs(tex_a.R - 0.5))
+     抠出细丝脊线，再乘高阈值稀疏门控（OverdriveArcThreshold=0.56）。
+   - Layer B — 压暗深蓝机体裂纹（OverdriveCrack*）：
+     通过 Saturate(Fresnel(PixelNormalWS) - Fresnel(VertexNormalWS)) 精准分离法线贴图凹凸缝隙，
+     以极低 HDR 强度（OverdriveCrackIntensity=2.4）温和渲染深蓝暗裂纹，杜绝过曝。
+3. 同步更新活跃实例 tripo_material_d4e4e79f-ee39-405f-b365-f61ffa22faa7（保持 OverdriveArcAlpha=0.0），
+   并创建/同步存档预设 MI_HeavyAuto_ArcCrack_Archive（OverdriveArcAlpha=1.0 便于在编辑器直接预览与复用）。
 
 运行方式（UE 5.8 编辑器底部 Output Log 切到 Python）：
 exec(open(r"D:/UE5/GAS/Scripts/setup_br80_overdrive_vfx.py", encoding="utf-8").read())
@@ -23,15 +25,28 @@ mel = unreal.MaterialEditingLibrary
 eal = unreal.EditorAssetLibrary
 asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
 
-MASTER_MAT_PATH = "/Game/customMaterials/weapon_heavyAuto/heavyAuto_noUpGrip/Materials/M_HeavyAuto_WeaponMaster"
-WEAPON_MI_PATH = "/Game/customMaterials/weapon_heavyAuto/heavyAuto_noUpGrip/Materials/tripo_material_d4e4e79f-ee39-405f-b365-f61ffa22faa7"
-NOISE_TEX_PATH = "/Game/MixedVFX/Textures/T_Noise_05"
+MAT_PKG = "/Game/customMaterials/weapon_heavyAuto/heavyAuto_noUpGrip/Materials"
+MASTER_MAT_PATH = f"{MAT_PKG}/M_HeavyAuto_WeaponMaster"
+WEAPON_MI_PATH = f"{MAT_PKG}/tripo_material_d4e4e79f-ee39-405f-b365-f61ffa22faa7"
+ARCHIVE_MI_NAME = "MI_HeavyAuto_ArcCrack_Archive"
+ARCHIVE_MI_PATH = f"{MAT_PKG}/{ARCHIVE_MI_NAME}"
 
-HOLO_PKG = "/Game/customMaterials/weapon_heavyAuto"
-HOLO_MAT_NAME = "M_OverdriveHoloRing"
-HOLO_MAT_PATH = f"{HOLO_PKG}/{HOLO_MAT_NAME}"
-HOLO_MI_INNER_NAME = "MI_OverdriveHoloRing_Inner"
-HOLO_MI_OUTER_NAME = "MI_OverdriveHoloRing_Outer"
+NOISE_TEX_PATH = "/Game/MixedVFX/Textures/T_Noise_05"
+DEFAULT_BASECOLOR_PATH = "/Game/customMaterials/weapon_heavyAuto/heavyAuto_noUpGrip/Textures/7671b202-0ecf-4560-9f04-7c1178aa0ec6_basecolor"
+DEFAULT_NORMAL_PATH = "/Game/customMaterials/weapon_heavyAuto/heavyAuto_noUpGrip/Textures/7671b202-0ecf-4560-9f04-7c1178aa0ec6_normal"
+DEFAULT_RM_PATH = "/Game/customMaterials/weapon_heavyAuto/heavyAuto_noUpGrip/Textures/7671b202-0ecf-4560-9f04-7c1178aa0ec6_rm"
+
+OVERDRIVE_SCALARS = {
+    "VentMaskMin": 0.055,
+    "VentMaskMax": 0.16,
+    "EnableOverdriveArc": 1.0,
+    "OverdriveArcLineWidth": 0.028,
+    "OverdriveArcThreshold": 0.56,
+    "OverdriveArcIntensity": 24.0,
+    "OverdriveCrackIntensity": 2.4,
+}
+ARC_COLOR = unreal.LinearColor(0.03, 0.35, 1.0, 1.0)
+CRACK_COLOR = unreal.LinearColor(0.02, 0.24, 1.0, 1.0)
 
 
 def _wire(src, src_out, dst, dst_in):
@@ -70,7 +85,7 @@ def _load_or_raise(asset_path, expected_cls=None):
     return obj
 
 
-def _scalar(mat, name, val, x, y, group=""):
+def _scalar(mat, name, val, x, y, group="OverdriveArc"):
     e = mel.create_material_expression(mat, unreal.MaterialExpressionScalarParameter, x, y)
     e.set_editor_property("parameter_name", name)
     e.set_editor_property("default_value", float(val))
@@ -79,10 +94,10 @@ def _scalar(mat, name, val, x, y, group=""):
     return e
 
 
-def _vector(mat, name, rgba, x, y, group=""):
+def _vector(mat, name, rgba_color, x, y, group="OverdriveArc"):
     e = mel.create_material_expression(mat, unreal.MaterialExpressionVectorParameter, x, y)
     e.set_editor_property("parameter_name", name)
-    e.set_editor_property("default_value", unreal.LinearColor(*rgba))
+    e.set_editor_property("default_value", rgba_color)
     if group:
         e.set_editor_property("group", group)
     return e
@@ -92,23 +107,6 @@ def _const(mat, val, x, y):
     e = mel.create_material_expression(mat, unreal.MaterialExpressionConstant, x, y)
     e.set_editor_property("r", float(val))
     return e
-
-
-def _const2(mat, r, g, x, y):
-    e = mel.create_material_expression(mat, unreal.MaterialExpressionConstant2Vector, x, y)
-    e.set_editor_property("r", float(r))
-    e.set_editor_property("g", float(g))
-    return e
-
-
-def _mask(mat, src, r, g, b, x, y):
-    m = mel.create_material_expression(mat, unreal.MaterialExpressionComponentMask, x, y)
-    m.set_editor_property("r", bool(r))
-    m.set_editor_property("g", bool(g))
-    m.set_editor_property("b", bool(b))
-    m.set_editor_property("a", False)
-    _wire(src, "", m, "")
-    return m
 
 
 def _bin_op(mat, expr_cls, a, b, x, y, out_a="", out_b=""):
@@ -124,452 +122,216 @@ def _unary(mat, expr_cls, src, x, y, out_src="", pin_in=""):
     return e
 
 
+def _strip_existing_overdrive_branch(mat):
+    """在重建电弧分支前，安全拆回原散热窗 Emissive 主干（保留 PBR 与 HeatGlow 节点）。"""
+    exprs = mel.get_material_expressions(mat)
+    vent_out_expr = None
+    for expr in exprs:
+        if isinstance(expr, unreal.MaterialExpressionScalarParameter):
+            pname = str(expr.get_editor_property("parameter_name"))
+            if pname == "VentMaskMin":
+                expr.set_editor_property("default_value", OVERDRIVE_SCALARS["VentMaskMin"])
+            elif pname == "VentMaskMax":
+                expr.set_editor_property("default_value", OVERDRIVE_SCALARS["VentMaskMax"])
+
+    # 若 MP_EmissiveColor 已外接了 Add(vent_em, overdrive_gated)，则沿 A 端回退一步并清理孤立节点
+    em_node = mel.get_material_property_input_node(mat, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    em_out = mel.get_material_property_input_node_output_name(mat, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    has_overdrive = any(
+        isinstance(e, unreal.MaterialExpressionScalarParameter)
+        and str(e.get_editor_property("parameter_name")) == "OverdriveArcAlpha"
+        for e in exprs
+    )
+    if has_overdrive and isinstance(em_node, unreal.MaterialExpressionAdd):
+        a_src = mel.get_material_expression_input_node(em_node, "A") if hasattr(mel, "get_material_expression_input_node") else None
+        if a_src:
+            vent_out_expr = a_src
+            _wire_prop(vent_out_expr, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+            mel.delete_unused_material_expressions(mat) if hasattr(mel, "delete_unused_material_expressions") else None
+            return vent_out_expr, ""
+
+    if not em_node:
+        raise RuntimeError(f"{MASTER_MAT_PATH} 的 MP_EMISSIVE_COLOR 未连接源节点！")
+    return em_node, em_out
+
+
 def upgrade_weapon_master_with_overdrive_arc():
     mat = _load_or_raise(MASTER_MAT_PATH, unreal.Material)
     noise_tex = _load_or_raise(NOISE_TEX_PATH, unreal.Texture2D)
 
-    already_upgraded = False
-    for expr in mel.get_material_expressions(mat):
-        if isinstance(expr, unreal.MaterialExpressionScalarParameter):
-            if str(expr.get_editor_property("parameter_name")) == "OverdriveArcAlpha":
-                already_upgraded = True
-                break
+    already_upgraded = any(
+        isinstance(e, unreal.MaterialExpressionScalarParameter)
+        and str(e.get_editor_property("parameter_name")) == "OverdriveCrackIntensity"
+        for e in mel.get_material_expressions(mat)
+    )
 
     if not already_upgraded:
-        existing_em = mel.get_material_property_input_node(
-            mat, unreal.MaterialProperty.MP_EMISSIVE_COLOR
-        )
-        existing_em_out = mel.get_material_property_input_node_output_name(
-            mat, unreal.MaterialProperty.MP_EMISSIVE_COLOR
-        )
-        if not existing_em:
-            raise RuntimeError(f"{MASTER_MAT_PATH} 的 MP_EMISSIVE_COLOR 未连接源节点！")
+        existing_em, existing_em_out = _strip_existing_overdrive_branch(mat)
 
-        enable_arc = _scalar(mat, "EnableOverdriveArc", 1.0, -1380, -1580, group="OverdriveArc")
-        arc_alpha = _scalar(mat, "OverdriveArcAlpha", 0.0, -1380, -1480, group="OverdriveArc")
-        enable_sat = _unary(mat, unreal.MaterialExpressionSaturate, enable_arc, -1180, -1580)
-        alpha_sat = _unary(mat, unreal.MaterialExpressionSaturate, arc_alpha, -1180, -1480)
-        arc_gate = _bin_op(mat, unreal.MaterialExpressionMultiply, enable_sat, alpha_sat, -960, -1530)
+        # 开关与动画 Alpha 门控
+        enable_arc = _scalar(mat, "EnableOverdriveArc", 1.0, -1480, -1580)
+        arc_alpha = _scalar(mat, "OverdriveArcAlpha", 0.0, -1480, -1480)
+        enable_sat = _unary(mat, unreal.MaterialExpressionSaturate, enable_arc, -1280, -1580)
+        alpha_sat = _unary(mat, unreal.MaterialExpressionSaturate, arc_alpha, -1280, -1480)
+        arc_gate = _bin_op(mat, unreal.MaterialExpressionMultiply, enable_sat, alpha_sat, -1080, -1530)
 
-        fresnel = mel.create_material_expression(mat, unreal.MaterialExpressionFresnel, -960, -1720)
-        fresnel.set_editor_property("exponent", 5.0)
-        fresnel.set_editor_property("base_reflect_fraction", 0.01)
+        # 宏观顶点法线 Fresnel vs 像素法线 Fresnel（分离轮廓电弧与表面法线裂纹）
+        vnorm = mel.create_material_expression(mat, unreal.MaterialExpressionVertexNormalWS, -1280, -1720)
+        fresnel_macro = mel.create_material_expression(mat, unreal.MaterialExpressionFresnel, -1040, -1720)
+        fresnel_macro.set_editor_property("exponent", 4.0)
+        fresnel_macro.set_editor_property("base_reflect_fraction", 0.0)
+        _wire(vnorm, "", fresnel_macro, "Normal")
 
-        uv_node = mel.create_material_expression(
-            mat, unreal.MaterialExpressionTextureCoordinate, -1620, -1860
-        )
+        fresnel_pixel = mel.create_material_expression(mat, unreal.MaterialExpressionFresnel, -1040, -1340)
+        fresnel_pixel.set_editor_property("exponent", 5.0)
+        fresnel_pixel.set_editor_property("base_reflect_fraction", 0.0)
+        sub_crack = _bin_op(mat, unreal.MaterialExpressionSubtract, fresnel_pixel, fresnel_macro, -820, -1380)
+        crack_mask = _unary(mat, unreal.MaterialExpressionSaturate, sub_crack, -640, -1380)
 
-        uv_a = _bin_op(
-            mat,
-            unreal.MaterialExpressionMultiply,
-            uv_node,
-            _const(mat, 4.0, -1620, -1760),
-            -1420,
-            -1860,
-        )
-        pan_a = mel.create_material_expression(mat, unreal.MaterialExpressionPanner, -1220, -1860)
-        pan_a.set_editor_property("speed_x", 1.6)
-        pan_a.set_editor_property("speed_y", 0.25)
+        # Layer A: 极细稀疏深电蓝轮廓电弧丝
+        uv_node = mel.create_material_expression(mat, unreal.MaterialExpressionTextureCoordinate, -1820, -1920)
+        uv_a = _bin_op(mat, unreal.MaterialExpressionMultiply, uv_node, _const(mat, 6.5, -1820, -1820), -1620, -1920)
+        pan_a = mel.create_material_expression(mat, unreal.MaterialExpressionPanner, -1420, -1920)
+        pan_a.set_editor_property("speed_x", 1.8)
+        pan_a.set_editor_property("speed_y", 0.30)
         _wire(uv_a, "", pan_a, "Coordinate")
 
-        tex_a = mel.create_material_expression(
-            mat, unreal.MaterialExpressionTextureSampleParameter2D, -1000, -1960
-        )
+        tex_a = mel.create_material_expression(mat, unreal.MaterialExpressionTextureSampleParameter2D, -1200, -1960)
         tex_a.set_editor_property("parameter_name", "OverdriveArcNoiseTexture")
         tex_a.set_editor_property("texture", noise_tex)
         tex_a.set_editor_property("sampler_type", unreal.MaterialSamplerType.SAMPLERTYPE_COLOR)
         tex_a.set_editor_property("group", "OverdriveArc")
         _wire_any(pan_a, "", tex_a, ("UVs", "Coordinates"))
 
-        uv_b = _bin_op(
-            mat,
-            unreal.MaterialExpressionMultiply,
-            uv_node,
-            _const(mat, 7.5, -1620, -1680),
-            -1420,
-            -1700,
+        centered_a = _bin_op(
+            mat, unreal.MaterialExpressionSubtract, tex_a, _const(mat, 0.5, -1180, -1820), -980, -1940, out_a="R"
         )
-        pan_b = mel.create_material_expression(mat, unreal.MaterialExpressionPanner, -1220, -1700)
-        pan_b.set_editor_property("speed_x", -2.2)
-        pan_b.set_editor_property("speed_y", 0.65)
+        dist_a = _unary(mat, unreal.MaterialExpressionAbs, centered_a, -800, -1940)
+        line_w = _scalar(mat, "OverdriveArcLineWidth", OVERDRIVE_SCALARS["OverdriveArcLineWidth"], -980, -2060)
+        ss_line = mel.create_material_expression(mat, unreal.MaterialExpressionSmoothStep, -620, -1960)
+        _wire(_const(mat, 0.0, -800, -2040), "", ss_line, "Min")
+        _wire(line_w, "", ss_line, "Max")
+        _wire(dist_a, "", ss_line, "Value")
+        vein_line = _unary(mat, unreal.MaterialExpressionOneMinus, ss_line, -440, -1960)
+
+        uv_b = _bin_op(mat, unreal.MaterialExpressionMultiply, uv_node, _const(mat, 3.8, -1820, -1720), -1620, -1760)
+        pan_b = mel.create_material_expression(mat, unreal.MaterialExpressionPanner, -1420, -1760)
+        pan_b.set_editor_property("speed_x", -1.3)
+        pan_b.set_editor_property("speed_y", 0.45)
         _wire(uv_b, "", pan_b, "Coordinate")
 
-        tex_b = mel.create_material_expression(
-            mat, unreal.MaterialExpressionTextureSample, -1000, -1720
-        )
+        tex_b = mel.create_material_expression(mat, unreal.MaterialExpressionTextureSample, -1200, -1780)
         tex_b.set_editor_property("texture", noise_tex)
         tex_b.set_editor_property("sampler_type", unreal.MaterialSamplerType.SAMPLERTYPE_COLOR)
         _wire_any(pan_b, "", tex_b, ("UVs", "Coordinates"))
 
-        arc_raw = _bin_op(
-            mat,
-            unreal.MaterialExpressionMultiply,
-            tex_a,
-            tex_b,
-            -760,
-            -1840,
-            out_a="R",
-            out_b="R",
-        )
+        arc_thr = _scalar(mat, "OverdriveArcThreshold", OVERDRIVE_SCALARS["OverdriveArcThreshold"], -980, -1820)
+        arc_thr_hi = _bin_op(mat, unreal.MaterialExpressionAdd, arc_thr, _const(mat, 0.12, -980, -1720), -780, -1780)
+        sparse_gate = mel.create_material_expression(mat, unreal.MaterialExpressionSmoothStep, -600, -1800)
+        _wire(arc_thr, "", sparse_gate, "Min")
+        _wire(arc_thr_hi, "", sparse_gate, "Max")
+        _wire(tex_b, "R", sparse_gate, "Value")
 
-        arc_thr = _scalar(mat, "OverdriveArcThreshold", 0.48, -960, -1960, group="OverdriveArc")
-        arc_max = _bin_op(
+        arc_pattern = _bin_op(mat, unreal.MaterialExpressionMultiply, vein_line, sparse_gate, -260, -1880)
+        arc_mask = _bin_op(mat, unreal.MaterialExpressionMultiply, fresnel_macro, arc_pattern, -80, -1780)
+
+        arc_color = _vector(mat, "OverdriveArcColor", ARC_COLOR, -260, -1660)
+        arc_intensity = _scalar(mat, "OverdriveArcIntensity", OVERDRIVE_SCALARS["OverdriveArcIntensity"], -260, -1520)
+        arc_hdr = _bin_op(mat, unreal.MaterialExpressionMultiply, arc_color, arc_intensity, -60, -1600, out_a="RGB")
+        arc_em = _bin_op(mat, unreal.MaterialExpressionMultiply, arc_hdr, arc_mask, 120, -1680)
+
+        # Layer B: 温和压暗的深蓝缝隙裂纹
+        crack_noise = _bin_op(
             mat,
             unreal.MaterialExpressionAdd,
-            arc_thr,
-            _const(mat, 0.14, -960, -1860),
-            -760,
-            -1960,
+            _const(mat, 0.55, -640, -1260),
+            _bin_op(mat, unreal.MaterialExpressionMultiply, tex_b, _const(mat, 0.45, -820, -1240), -640, -1180, out_a="R"),
+            -460,
+            -1240,
         )
-        arc_filament = mel.create_material_expression(
-            mat, unreal.MaterialExpressionSmoothStep, -540, -1860
-        )
-        _wire(arc_thr, "", arc_filament, "Min")
-        _wire(arc_max, "", arc_filament, "Max")
-        _wire(arc_raw, "", arc_filament, "Value")
+        crack_shaped = _bin_op(mat, unreal.MaterialExpressionMultiply, crack_mask, crack_noise, -280, -1320)
+        crack_color = _vector(mat, "OverdriveCrackColor", CRACK_COLOR, -280, -1180)
+        crack_intensity = _scalar(mat, "OverdriveCrackIntensity", OVERDRIVE_SCALARS["OverdriveCrackIntensity"], -280, -1040)
+        crack_hdr = _bin_op(mat, unreal.MaterialExpressionMultiply, crack_color, crack_intensity, -60, -1120, out_a="RGB")
+        crack_em = _bin_op(mat, unreal.MaterialExpressionMultiply, crack_hdr, crack_shaped, 120, -1220)
 
-        arc_edge = _bin_op(mat, unreal.MaterialExpressionMultiply, fresnel, arc_filament, -360, -1740)
-        arc_mask = _bin_op(mat, unreal.MaterialExpressionMultiply, arc_edge, arc_gate, -180, -1640)
-
-        arc_color = _vector(
-            mat, "OverdriveArcColor", (0.08, 0.90, 1.0, 1.0), -360, -1520, group="OverdriveArc"
-        )
-        arc_intensity = _scalar(
-            mat, "OverdriveArcIntensity", 45.0, -360, -1380, group="OverdriveArc"
-        )
-        arc_hdr = _bin_op(
-            mat,
-            unreal.MaterialExpressionMultiply,
-            arc_color,
-            arc_intensity,
-            -160,
-            -1460,
-            out_a="RGB",
-            out_b="",
-        )
-        arc_em = _bin_op(mat, unreal.MaterialExpressionMultiply, arc_hdr, arc_mask, 40, -1540)
-
+        overdrive_sum = _bin_op(mat, unreal.MaterialExpressionAdd, arc_em, crack_em, 300, -1460)
+        overdrive_gated = _bin_op(mat, unreal.MaterialExpressionMultiply, overdrive_sum, arc_gate, 480, -1480)
         final_em = _bin_op(
-            mat,
-            unreal.MaterialExpressionAdd,
-            existing_em,
-            arc_em,
-            560,
-            -900,
-            out_a=existing_em_out,
-            out_b="",
+            mat, unreal.MaterialExpressionAdd, existing_em, overdrive_gated, 680, -900, out_a=existing_em_out
         )
         _wire_prop(final_em, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
 
         mel.recompile_material(mat)
         eal.save_loaded_asset(mat, only_if_is_dirty=False)
-        unreal.log(f"[BR80_VFX] 已将 OverdriveArc 叠加接入并保存: {MASTER_MAT_PATH}")
+        unreal.log(f"[BR80_VFX] 已重构并保存 OverdriveArc/Crack 母材质: {MASTER_MAT_PATH}")
     else:
-        unreal.log(f"[BR80_VFX] 检测到 {MASTER_MAT_PATH} 已含 OverdriveArcAlpha，跳过重复连线。")
+        unreal.log(f"[BR80_VFX] 检测到 {MASTER_MAT_PATH} 已包含重构后的 OverdriveCrackIntensity，跳过重复连线。")
 
-    mi = _load_or_raise(WEAPON_MI_PATH, unreal.MaterialInstanceConstant)
+    return mat, noise_tex
+
+
+def _sync_mi(mi_path, master_mat, noise_tex, alpha_value, include_base_pbr=False):
+    mi = _load_or_raise(mi_path, unreal.MaterialInstanceConstant)
+    mel.set_material_instance_parent(mi, master_mat)
+    if include_base_pbr:
+        mel.set_material_instance_texture_parameter_value(
+            mi, "BaseColorTexture", _load_or_raise(DEFAULT_BASECOLOR_PATH, unreal.Texture2D)
+        )
+        mel.set_material_instance_texture_parameter_value(
+            mi, "NormalTexture", _load_or_raise(DEFAULT_NORMAL_PATH, unreal.Texture2D)
+        )
+        mel.set_material_instance_texture_parameter_value(
+            mi, "MetallicRoughnessTexture", _load_or_raise(DEFAULT_RM_PATH, unreal.Texture2D)
+        )
+        for k, v in {
+            "MicroDetailStrength": 0.25,
+            "MicroDetailTiling": 32.0,
+            "HeatGlow": 1.2,
+            "IdleBreathSpeed": 0.45,
+            "IdleBreathDepth": 0.38,
+            "RPMProgress": 0.0,
+            "RPMGlowBoost": 160.0,
+            "OverchargeProgress": 0.0,
+            "OverchargeGlowBoost": 120.0,
+            "OverchargeBreathSpeed": 4.5,
+        }.items():
+            mel.set_material_instance_scalar_parameter_value(mi, k, float(v))
+        mel.set_material_instance_vector_parameter_value(
+            mi, "OverheatColor", unreal.LinearColor(0.05, 0.85, 1.0, 1.0)
+        )
+
     mel.set_material_instance_texture_parameter_value(mi, "OverdriveArcNoiseTexture", noise_tex)
-    for k, v in {
-        "EnableOverdriveArc": 1.0,
-        "OverdriveArcAlpha": 0.0,
-        "OverdriveArcThreshold": 0.48,
-        "OverdriveArcIntensity": 45.0,
-    }.items():
+    for k, v in OVERDRIVE_SCALARS.items():
         mel.set_material_instance_scalar_parameter_value(mi, k, float(v))
-    mel.set_material_instance_vector_parameter_value(
-        mi, "OverdriveArcColor", unreal.LinearColor(0.08, 0.90, 1.0, 1.0)
-    )
+    mel.set_material_instance_scalar_parameter_value(mi, "OverdriveArcAlpha", float(alpha_value))
+    mel.set_material_instance_vector_parameter_value(mi, "OverdriveArcColor", ARC_COLOR)
+    mel.set_material_instance_vector_parameter_value(mi, "OverdriveCrackColor", CRACK_COLOR)
     mel.update_material_instance(mi)
     eal.save_loaded_asset(mi, only_if_is_dirty=False)
-    unreal.log(f"[BR80_VFX] 武器材质实例 OverdriveArc 参数已同步保存: {WEAPON_MI_PATH}")
+    return mi
 
 
-def _get_or_create_mi(pkg_path, name, parent_mat, scalars, vectors):
-    full = f"{pkg_path}/{name}"
-    if eal.does_asset_exist(full):
-        mi = _load_or_raise(full, unreal.MaterialInstanceConstant)
-    else:
+def ensure_archive_mi(master_mat, noise_tex):
+    if not eal.does_asset_exist(ARCHIVE_MI_PATH):
         mi = asset_tools.create_asset(
-            name,
-            pkg_path,
+            ARCHIVE_MI_NAME,
+            MAT_PKG,
             unreal.MaterialInstanceConstant,
             unreal.MaterialInstanceConstantFactoryNew(),
         )
         if not mi:
-            raise RuntimeError(f"创建材质实例失败: {full}")
-    mel.set_material_instance_parent(mi, parent_mat)
-    for k, v in scalars.items():
-        mel.set_material_instance_scalar_parameter_value(mi, k, float(v))
-    for k, v in vectors.items():
-        mel.set_material_instance_vector_parameter_value(mi, k, v)
-    mel.update_material_instance(mi)
-    eal.save_loaded_asset(mi, only_if_is_dirty=False)
-    unreal.log(f"[BR80_VFX] 全息环材质实例已保存: {full}")
-    return mi
-
-
-def build_overdrive_holo_ring_assets():
-    if eal.does_asset_exist(HOLO_MAT_PATH):
-        mat = _load_or_raise(HOLO_MAT_PATH, unreal.Material)
-        mel.delete_all_material_expressions(mat)
-    else:
-        mat = asset_tools.create_asset(
-            HOLO_MAT_NAME, HOLO_PKG, unreal.Material, unreal.MaterialFactoryNew()
-        )
-        if not mat:
-            raise RuntimeError(f"创建全息环母材质失败: {HOLO_MAT_PATH}")
-
-    mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_ADDITIVE)
-    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
-    mat.set_editor_property("two_sided", True)
-
-    uv = mel.create_material_expression(mat, unreal.MaterialExpressionTextureCoordinate, -1800, 0)
-    uv_c = _bin_op(
-        mat,
-        unreal.MaterialExpressionSubtract,
-        uv,
-        _const2(mat, 0.5, 0.5, -1800, 120),
-        -1580,
-        20,
-    )
-    dx = _mask(mat, uv_c, True, False, False, -1380, -120)
-    dy = _mask(mat, uv_c, False, True, False, -1380, 20)
-
-    dot_uv = _bin_op(mat, unreal.MaterialExpressionDotProduct, uv_c, uv_c, -1380, 180)
-    r = _unary(mat, unreal.MaterialExpressionSquareRoot, dot_uv, -1200, 180)
-
-    atan2_n = mel.create_material_expression(mat, unreal.MaterialExpressionArctangent2, -1180, -80)
-    _wire(dy, "", atan2_n, "Y")
-    _wire(dx, "", atan2_n, "X")
-    theta_norm = _bin_op(
-        mat,
-        unreal.MaterialExpressionMultiply,
-        atan2_n,
-        _const(mat, 0.15915494, -1180, 40),
-        -980,
-        -60,
-    )
-
-    time_n = mel.create_material_expression(mat, unreal.MaterialExpressionTime, -1380, -340)
-    spin_speed = _scalar(mat, "SpinSpeed", 1.2, -1380, -480, group="HoloRing")
-    rpm_prog = _scalar(mat, "RPMProgress", 0.0, -1580, -580, group="HoloRing")
-    rpm_sat = _unary(mat, unreal.MaterialExpressionSaturate, rpm_prog, -1380, -580)
-    rpm_mult = _bin_op(
-        mat,
-        unreal.MaterialExpressionAdd,
-        _const(mat, 1.0, -1200, -640),
-        _bin_op(
-            mat,
-            unreal.MaterialExpressionMultiply,
-            rpm_sat,
-            _const(mat, 1.2, -1200, -560),
-            -1040,
-            -580,
-        ),
-        -880,
-        -600,
-    )
-    spin_rate = _bin_op(mat, unreal.MaterialExpressionMultiply, spin_speed, rpm_mult, -720, -480)
-    spin_off = _bin_op(mat, unreal.MaterialExpressionMultiply, time_n, spin_rate, -560, -380)
-    angle_rot = _bin_op(mat, unreal.MaterialExpressionAdd, theta_norm, spin_off, -400, -180)
-
-    ring_radius = _scalar(mat, "RingRadius", 0.38, -1200, 320, group="HoloRing")
-    ring_thick = _scalar(mat, "RingThickness", 0.022, -1200, 440, group="HoloRing")
-    dist_main = _unary(
-        mat,
-        unreal.MaterialExpressionAbs,
-        _bin_op(mat, unreal.MaterialExpressionSubtract, r, ring_radius, -980, 260),
-        -800,
-        260,
-    )
-    thick_min = _bin_op(
-        mat,
-        unreal.MaterialExpressionMultiply,
-        ring_thick,
-        _const(mat, 0.35, -980, 440),
-        -800,
-        400,
-    )
-    ss_main = mel.create_material_expression(mat, unreal.MaterialExpressionSmoothStep, -600, 280)
-    _wire(thick_min, "", ss_main, "Min")
-    _wire(ring_thick, "", ss_main, "Max")
-    _wire(dist_main, "", ss_main, "Value")
-    main_ring = _unary(mat, unreal.MaterialExpressionOneMinus, ss_main, -420, 280)
-
-    seg_count = _scalar(mat, "SegmentCount", 6.0, -400, -340, group="HoloRing")
-    seg_duty = _scalar(mat, "SegmentDuty", 0.15, -240, -340, group="HoloRing")
-    seg_wave = _unary(
-        mat,
-        unreal.MaterialExpressionSine,
-        _bin_op(mat, unreal.MaterialExpressionMultiply, angle_rot, seg_count, -220, -200),
-        -60,
-        -200,
-    )
-    seg_max = _bin_op(
-        mat,
-        unreal.MaterialExpressionAdd,
-        seg_duty,
-        _const(mat, 0.12, -240, -440),
-        -60,
-        -380,
-    )
-    seg_mask = mel.create_material_expression(mat, unreal.MaterialExpressionSmoothStep, 120, -240)
-    _wire(seg_duty, "", seg_mask, "Min")
-    _wire(seg_max, "", seg_mask, "Max")
-    _wire(seg_wave, "", seg_mask, "Value")
-
-    rail_r = _bin_op(
-        mat,
-        unreal.MaterialExpressionSubtract,
-        ring_radius,
-        _const(mat, 0.045, -1200, 560),
-        -980,
-        540,
-    )
-    rail_dist = _unary(
-        mat,
-        unreal.MaterialExpressionAbs,
-        _bin_op(mat, unreal.MaterialExpressionSubtract, r, rail_r, -800, 540),
-        -640,
-        540,
-    )
-    ss_rail = mel.create_material_expression(mat, unreal.MaterialExpressionSmoothStep, -460, 540)
-    _wire(_const(mat, 0.002, -640, 620), "", ss_rail, "Min")
-    _wire(_const(mat, 0.009, -640, 700), "", ss_rail, "Max")
-    _wire(rail_dist, "", ss_rail, "Value")
-    thin_rail = _bin_op(
-        mat,
-        unreal.MaterialExpressionMultiply,
-        _unary(mat, unreal.MaterialExpressionOneMinus, ss_rail, -280, 540),
-        _const(mat, 0.45, -280, 640),
-        -100,
-        540,
-    )
-
-    ring_shape = _bin_op(
-        mat,
-        unreal.MaterialExpressionAdd,
-        _bin_op(mat, unreal.MaterialExpressionMultiply, main_ring, seg_mask, 280, 80),
-        thin_rail,
-        440,
-        220,
-    )
-
-    scan_in = _bin_op(
-        mat,
-        unreal.MaterialExpressionAdd,
-        _bin_op(
-            mat,
-            unreal.MaterialExpressionMultiply,
-            dy,
-            _const(mat, 48.0, -1180, -220),
-            -980,
-            -220,
-        ),
-        _bin_op(
-            mat,
-            unreal.MaterialExpressionMultiply,
-            time_n,
-            _const(mat, 2.5, -1180, -320),
-            -980,
-            -320,
-        ),
-        -760,
-        -260,
-    )
-    scan_sin = _unary(mat, unreal.MaterialExpressionSine, scan_in, -580, -260)
-    scan_factor = _bin_op(
-        mat,
-        unreal.MaterialExpressionAdd,
-        _const(mat, 0.78, -580, -160),
-        _bin_op(
-            mat,
-            unreal.MaterialExpressionMultiply,
-            scan_sin,
-            _const(mat, 0.22, -580, -80),
-            -380,
-            -120,
-        ),
-        -180,
-        -120,
-    )
-
-    ss_edge = mel.create_material_expression(mat, unreal.MaterialExpressionSmoothStep, -600, 120)
-    _wire(_const(mat, 0.45, -800, 120), "", ss_edge, "Min")
-    _wire(_const(mat, 0.495, -800, 200), "", ss_edge, "Max")
-    _wire(r, "", ss_edge, "Value")
-    edge_fade = _unary(mat, unreal.MaterialExpressionOneMinus, ss_edge, -420, 120)
-
-    ring_color = _vector(mat, "RingColor", (0.05, 0.88, 1.0, 1.0), 280, -220, group="HoloRing")
-    ring_intensity = _scalar(mat, "RingIntensity", 14.0, 280, -60, group="HoloRing")
-    ring_opacity = _scalar(mat, "RingOpacity", 1.0, 280, 40, group="HoloRing")
-    op_sat = _unary(mat, unreal.MaterialExpressionSaturate, ring_opacity, 440, 40)
-
-    hdr_col = _bin_op(
-        mat,
-        unreal.MaterialExpressionMultiply,
-        ring_color,
-        ring_intensity,
-        480,
-        -140,
-        out_a="RGB",
-        out_b="",
-    )
-    shape_scan = _bin_op(mat, unreal.MaterialExpressionMultiply, ring_shape, scan_factor, 600, 180)
-    vis_mask = _bin_op(mat, unreal.MaterialExpressionMultiply, edge_fade, op_sat, 600, 60)
-    em_final = _bin_op(
-        mat,
-        unreal.MaterialExpressionMultiply,
-        _bin_op(mat, unreal.MaterialExpressionMultiply, hdr_col, shape_scan, 760, 20),
-        vis_mask,
-        920,
-        40,
-    )
-    _wire_prop(em_final, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
-
-    mel.layout_material_expressions(mat)
-    mel.recompile_material(mat)
-    eal.save_loaded_asset(mat, only_if_is_dirty=False)
-    unreal.log(f"[BR80_VFX] 全息环母材质已编译并保存: {HOLO_MAT_PATH}")
-
-    _get_or_create_mi(
-        HOLO_PKG,
-        HOLO_MI_INNER_NAME,
-        mat,
-        scalars={
-            "RingRadius": 0.36,
-            "RingThickness": 0.024,
-            "SegmentCount": 12.0,
-            "SegmentDuty": 0.15,
-            "SpinSpeed": 1.35,
-            "RPMProgress": 0.0,
-            "RingIntensity": 18.0,
-            "RingOpacity": 1.0,
-        },
-        vectors={"RingColor": unreal.LinearColor(0.10, 0.92, 1.0, 1.0)},
-    )
-    _get_or_create_mi(
-        HOLO_PKG,
-        HOLO_MI_OUTER_NAME,
-        mat,
-        scalars={
-            "RingRadius": 0.40,
-            "RingThickness": 0.020,
-            "SegmentCount": 4.0,
-            "SegmentDuty": 0.20,
-            "SpinSpeed": -0.85,
-            "RPMProgress": 0.0,
-            "RingIntensity": 14.0,
-            "RingOpacity": 1.0,
-        },
-        vectors={"RingColor": unreal.LinearColor(0.02, 0.68, 1.0, 1.0)},
-    )
+            raise RuntimeError(f"创建存档材质实例失败: {ARCHIVE_MI_PATH}")
+    _sync_mi(ARCHIVE_MI_PATH, master_mat, noise_tex, alpha_value=1.0, include_base_pbr=True)
+    unreal.log(f"[BR80_VFX] 弧丝与暗裂纹存档实例已保存: {ARCHIVE_MI_PATH}")
 
 
 def run():
-    upgrade_weapon_master_with_overdrive_arc()
-    build_overdrive_holo_ring_assets()
-    unreal.log("[BR80_VFX] Part A 与 Part B 全部执行完毕！")
+    master_mat, noise_tex = upgrade_weapon_master_with_overdrive_arc()
+    _sync_mi(WEAPON_MI_PATH, master_mat, noise_tex, alpha_value=0.0, include_base_pbr=False)
+    unreal.log(f"[BR80_VFX] 现役武器材质实例已同步保存: {WEAPON_MI_PATH}")
+    ensure_archive_mi(master_mat, noise_tex)
+    unreal.log("[BR80_VFX] 全部更新与存档完成！")
 
 
 # UE 5.8 Python 规范：末尾直接调用 run()

@@ -10,7 +10,7 @@ UE 5.8 武器材质升级脚本 (upgrade_br80_weapon_material.py)
    - 完整保留原 glTF PBR 贴图通路（BaseColor / Metallic / Roughness / Normal / AO）。
    - 接入平铺微磨砂法线 T_Base_Tile_DetailNormal（暴露 MicroDetailStrength=0.25, MicroDetailTiling=32.0），
      通过 BlendAngleCorrectedNormals 叠加微法线，并驱动轻微粗糙度起伏消除近景发软。
-   - 从 BaseColor 提取 (B - R) -> SmoothStep(VentMaskMin=0.035, VentMaskMax=0.14) 自动抠出青色散热窗遮罩。
+   - 从 BaseColor 提取 (B - R) -> SmoothStep(VentMaskMin=0.055, VentMaskMax=0.16) 自动抠出青色散热窗遮罩。
    - 自发光强度 = Max(0, HeatGlow + Saturate(OverchargeProgress) * OverchargeGlowBoost)，
      乘以 OverheatColor(0.05, 0.85, 1.0) 与散热窗遮罩接入 Emissive Color。
 3. 将原材质实例 tripo_material_d4e4e79f-ee39-405f-b365-f61ffa22faa7 的 Parent 重定向到
@@ -295,12 +295,12 @@ def build_master_material(textures):
     _wire(_const(mat, 0.96, -360, 620), "", rough_clamp, "Max")
     _wire_prop(rough_clamp, "", unreal.MaterialProperty.MP_ROUGHNESS)
 
-    # 3. 仅青色散热窗自动抠图 (B - R -> SmoothStep(0.035, 0.14)) + 待机轻呼吸 + 射速驱动 (RPMProgress) + 过载加速呼吸 (OverchargeProgress)
+    # 3. 仅青色散热窗自动抠图 (B - R -> SmoothStep(0.055, 0.16)) + 待机轻呼吸 + 射速驱动 (RPMProgress) + 过载加速呼吸 (OverchargeProgress)
     sub_br = _bin_op(
         mat, unreal.MaterialExpressionSubtract, tex_base, tex_base, -860, -640, out_a="B", out_b="R"
     )
-    vent_min = _scalar(mat, "VentMaskMin", 0.035, -860, -760, group="HeatGlow")
-    vent_max = _scalar(mat, "VentMaskMax", 0.14, -860, -680, group="HeatGlow")
+    vent_min = _scalar(mat, "VentMaskMin", 0.055, -860, -760, group="HeatGlow")
+    vent_max = _scalar(mat, "VentMaskMax", 0.16, -860, -680, group="HeatGlow")
     vent_mask = mel.create_material_expression(mat, unreal.MaterialExpressionSmoothStep, -620, -680)
     _wire(vent_min, "", vent_mask, "Min")
     _wire(vent_max, "", vent_mask, "Max")
@@ -393,8 +393,8 @@ def update_weapon_mi(mi, master_mat, textures):
     scalars = {
         "MicroDetailStrength": 0.25,
         "MicroDetailTiling": 32.0,
-        "VentMaskMin": 0.035,
-        "VentMaskMax": 0.14,
+        "VentMaskMin": 0.055,
+        "VentMaskMax": 0.16,
         "HeatGlow": 1.5,
         "IdleBreathSpeed": 0.45,
         "IdleBreathDepth": 0.38,

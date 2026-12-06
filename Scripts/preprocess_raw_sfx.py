@@ -391,7 +391,62 @@ def main() -> None:
     steam = normalize_peak_db(steam, -14.0)
     write_wav(os.path.join(OUT_ROOT, "SFX_Env_SteamPipe_Loop.wav"), steam)
 
-    print("=== Done: 21 processed WAVs ===")
+    # 22. Shotgun Fire (Dragonbreath, Mono crisp onset)
+    ch, _ = read_wav_float(os.path.join(RAW_ROOT, r"反馈\枪互动\shotgunFire.wav"))
+    write_wav(
+        os.path.join(OUT_ROOT, "SFX_Fire_Shotgun_01.wav"),
+        trim_standard(to_mono(ch), onset_db=-22.0, tail_db=-34.0, pre_ms=2.0, fade_in_ms=1.0, fade_out_ms=45.0, target_peak_db=-1.0),
+    )
+
+    # 23. Rocket / Heavy Homing Cannon Fire (Mono crisp onset)
+    ch, _ = read_wav_float(os.path.join(RAW_ROOT, r"反馈\枪互动\火箭筒发射.wav"))
+    write_wav(
+        os.path.join(OUT_ROOT, "SFX_Fire_Rocket_01.wav"),
+        trim_standard(to_mono(ch), onset_db=-24.0, tail_db=-34.0, pre_ms=2.0, fade_in_ms=1.5, fade_out_ms=55.0, target_peak_db=-1.0),
+    )
+
+    # 24. HitMarker Normal (2D Stereo)
+    ch, _ = read_wav_float(os.path.join(RAW_ROOT, r"反馈\枪互动\击中\弱点打击_普通.wav"))
+    write_wav(
+        os.path.join(OUT_ROOT, "SFX_HitMarker_Normal_01.wav"),
+        trim_standard(ch, onset_db=-24.0, tail_db=-38.0, pre_ms=2.0, fade_in_ms=1.0, fade_out_ms=25.0, target_peak_db=-1.5),
+    )
+
+    # 25-28. Kill Confirm 01..04 (2D Stereo, skip leading ~0.45s ambient tail before chime)
+    kill_files = [
+        r"反馈\枪互动\击中\重型击杀确认.wav",
+        r"反馈\枪互动\击中\重型击杀确认2.wav",
+        r"反馈\枪互动\击中\重型击杀确认3.wav",
+        r"反馈\枪互动\击中\重型击杀确认4.wav",
+    ]
+    for idx, fname in enumerate(kill_files, start=1):
+        ch, _ = read_wav_float(os.path.join(RAW_ROOT, fname))
+        write_wav(
+            os.path.join(OUT_ROOT, f"SFX_KillConfirm_0{idx}.wav"),
+            trim_standard(ch, onset_db=-20.0, tail_db=-36.0, pre_ms=2.0, fade_in_ms=1.5, fade_out_ms=45.0, target_peak_db=-1.5, min_search_s=0.45),
+        )
+
+    # 29. Dash Ready (2D Stereo)
+    ch, _ = read_wav_float(os.path.join(RAW_ROOT, r"反馈\dash蓄力完成.wav"))
+    write_wav(
+        os.path.join(OUT_ROOT, "SFX_Dash_Ready_01.wav"),
+        trim_standard(ch, onset_db=-28.0, tail_db=-38.0, pre_ms=2.0, fade_in_ms=1.5, fade_out_ms=35.0, target_peak_db=-2.0),
+    )
+
+    # 30. Slide Concrete Loop (Mono, slice steady 4s segment + seamless crossfade)
+    ch, _ = read_wav_float(os.path.join(RAW_ROOT, r"反馈\地面反馈\滑铲_水泥地.wav"))
+    slide_conc_seg = slice_channels(to_mono(ch), int(1.0 * TARGET_SR), int(5.0 * TARGET_SR))
+    slide_conc_loop = make_seamless_loop(remove_dc(slide_conc_seg), xfade_s=0.25)
+    slide_conc_loop = normalize_peak_db(slide_conc_loop, -8.0)
+    write_wav(os.path.join(OUT_ROOT, "SFX_Slide_Concrete_Loop.wav"), slide_conc_loop)
+
+    # 31. Slide Default Loop (Mono, seamless crossfade + normalize)
+    ch, _ = read_wav_float(os.path.join(RAW_ROOT, r"反馈\地面反馈\滑铲_草.wav"))
+    slide_def_loop = make_seamless_loop(remove_dc(to_mono(ch)), xfade_s=0.25)
+    slide_def_loop = normalize_peak_db(slide_def_loop, -8.0)
+    write_wav(os.path.join(OUT_ROOT, "SFX_Slide_Default_Loop.wav"), slide_def_loop)
+
+    print("=== Done: 31 processed WAVs ===")
 
 
 if __name__ == "__main__":

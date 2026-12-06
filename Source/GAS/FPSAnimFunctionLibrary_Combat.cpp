@@ -414,6 +414,205 @@ int32 UFPSAnimFunctionLibrary::CFLF_ExplodeRadialDamage(
 	return DamagedCount;
 }
 
+namespace ShotgunTraceInternal
+{
+	void ResolveActorFaction(const AActor* Actor, const FGameplayTag& PlayerTag, const FGameplayTag& EnemyTag, bool& bOutIsPlayer, bool& bOutIsEnemy)
+	{
+		bOutIsPlayer = false;
+		bOutIsEnemy = false;
+		if (!Actor)
+		{
+			return;
+		}
+
+		if (UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(const_cast<AActor*>(Actor)))
+		{
+			bOutIsPlayer = PlayerTag.IsValid() && ASC->HasMatchingGameplayTag(PlayerTag);
+			bOutIsEnemy = EnemyTag.IsValid() && ASC->HasMatchingGameplayTag(EnemyTag);
+			return;
+		}
+
+		if (const APawn* Pawn = Cast<APawn>(Actor))
+		{
+			bOutIsPlayer = Pawn->IsPlayerControlled();
+			bOutIsEnemy = !bOutIsPlayer;
+		}
+	}
+}
+
+// ----------------------------------------------------------------------------
+// 龙息霰弹 9 丸固定环形散射射线（1中心 + 3内圈 + 5外圈，聚合伤害与弱点倍率）
+// ----------------------------------------------------------------------------
+int32 UFPSAnimFunctionLibrary::CFLF_FireShotgunPatternTraces(
+	const UObject* WorldContextObject,
+	AActor* InstigatorActor,
+	AActor* IgnoreWeaponActor,
+	FVector TraceStart,
+	FVector AimDirection,
+	float Range,
+	float SpreadHalfAngleDeg,
+	float PelletDamage,
+	float WeakspotMultiplier,
+	float JitterDegrees,
+	bool bDrawDebug,
+	TArray<FVector>& OutHitLocations,
+	TArray<FVector>& OutHitNormals,
+	bool& bOutHitAnyWeakspot)
+{
+	OutHitLocations.Reset();
+	OutHitNormals.Reset();
+	bOutHitAnyWeakspot = false;
+
+	UWorld* World = WorldContextObject
+		? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::LogAndReturnNull)
+		: nullptr;
+	if (!World && InstigatorActor)
+	{
+		World = InstigatorActor->GetWorld();
+	}
+	if (!World)
+	{
+		return 0;
+	}
+
+	// 智能兜底起点与瞄准方向，防止零向量传参打向世界原点
+	FVector EyeLoc = FVector::ZeroVector;
+	FRotator EyeRot = FRotator::ZeroRotator;
+	if (InstigatorActor)
+	{
+		InstigatorActor->GetActorEyesViewPoint(EyeLoc, EyeRot);
+	}
+	if (TraceStart.IsNearlyZero(1.0f))
+	{
+		TraceStart = !EyeLoc.IsNearlyZero() ? EyeLoc : (InstigatorActor ? InstigatorActor->GetActorLocation() : FVector::ZeroVector);
+	}
+	if (AimDirection.IsNearlyZero(1.0e-3f))
+	{
+		AimDirection = InstigatorActor ? EyeRot.Vector() : FVector::ForwardVector;
+	}
+
+	const FVector Forward = AimDirection.GetSafeNormal();
+	const FVector RefUp = (FMath::Abs(Forward.Z) > 0.99f) ? FVector::RightVector : FVector::UpVector;
+	const FVector Right = FVector::CrossProduct(RefUp, Forward).GetSafeNormal();
+	const FVector Up = FVector::CrossProduct(Forward, Right).GetSafeNormal();
+
+	const float SafeRange = FMath::Max(50.0f, Range);
+	const float SafeSpreadDeg = FMath::Clamp(SpreadHalfAngleDeg, 0.0f, 45.0f);
+	const float SafePelletDmg = FMath::Max(0.0f, PelletDamage);
+	const float SafeWeakMult = FMath::Max(1.0f, WeakspotMultiplier);
+	const float SafeJitterDeg = FMath::Max(0.0f, JitterDegrees);
+
+	// 1. 解析发射者阵营（与 CFLF_SphereDamageHostiles 统一口径）
+	const FGameplayTag PlayerTag = FGameplayTag::RequestGameplayTag(FName("Team.Player"), false);
+	const FGameplayTag EnemyTag = FGameplayTag::RequestGameplayTag(FName("Team.Enemy"), false);
+	bool bInstigatorIsPlayer = false;
+	bool bInstigatorIsEnemy = false;
+	ShotgunTraceInternal::ResolveActorFaction(InstigatorActor, PlayerTag, EnemyTag, bInstigatorIsPlayer, bInstigatorIsEnemy);
+
+	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(DragonBreathShotgunTrace), false, InstigatorActor);
+	QueryParams.bReturnPhysicalMaterial = false;
+	if (InstigatorActor)
+	{
+		QueryParams.AddIgnoredActor(InstigatorActor);
+	}
+	if (IgnoreWeaponActor)
+	{
+		QueryParams.AddIgnoredActor(IgnoreWeaponActor);
+	}
+
+	struct FPelletOffset
+	{
+		float RingFrac;
+		float AngleDeg;
+	};
+	static constexpr FPelletOffset Pattern[9] = {
+		{ 0.0f,   0.0f },
+		{ 0.45f,  30.0f }, { 0.45f, 150.0f }, { 0.45f, 270.0f },
+		{ 1.0f,   0.0f },  { 1.0f,  72.0f },  { 1.0f,  144.0f }, { 1.0f, 216.0f }, { 1.0f, 288.0f }
+	};
+
+	struct FShotgunDamageAccum
+	{
+		float TotalDamage = 0.0f;
+		bool bHitWeakspot = false;
+	};
+	TMap<AActor*, FShotgunDamageAccum> DamageByActor;
+
+	for (const FPelletOffset& P : Pattern)
+	{
+		const float AngleRad = FMath::DegreesToRadians(P.AngleDeg);
+		const float RingDeg = P.RingFrac * SafeSpreadDeg;
+		const float OffXDeg = FMath::Cos(AngleRad) * RingDeg + FMath::FRandRange(-SafeJitterDeg, SafeJitterDeg);
+		const float OffYDeg = FMath::Sin(AngleRad) * RingDeg + FMath::FRandRange(-SafeJitterDeg, SafeJitterDeg);
+
+		const FVector PelletDir = (
+			Forward
+			+ Right * FMath::Tan(FMath::DegreesToRadians(OffXDeg))
+			+ Up * FMath::Tan(FMath::DegreesToRadians(OffYDeg))
+		).GetSafeNormal();
+
+		const FVector TraceEnd = TraceStart + PelletDir * SafeRange;
+		FHitResult Hit;
+		const bool bHit = World->LineTraceSingleByChannel(Hit, TraceStart, TraceEnd, ECC_Visibility, QueryParams);
+
+		FColor DebugColor = FColor::Orange;
+		if (bHit)
+		{
+			OutHitLocations.Add(Hit.ImpactPoint);
+			OutHitNormals.Add(Hit.ImpactNormal);
+
+			AActor* HitActor = Hit.GetActor();
+			if (HitActor && HitActor != InstigatorActor && HitActor != IgnoreWeaponActor)
+			{
+				bool bTargetIsPlayer = false;
+				bool bTargetIsEnemy = false;
+				ShotgunTraceInternal::ResolveActorFaction(HitActor, PlayerTag, EnemyTag, bTargetIsPlayer, bTargetIsEnemy);
+
+				const bool bIsHostile = (bInstigatorIsPlayer && bTargetIsEnemy) || (bInstigatorIsEnemy && bTargetIsPlayer);
+				if (bIsHostile)
+				{
+					const bool bCompWeak = Hit.GetComponent() && Hit.GetComponent()->ComponentHasTag(FName("Weakspot"));
+					const FString BoneStr = Hit.BoneName.ToString();
+					const bool bBoneWeak = BoneStr.Contains(TEXT("head"), ESearchCase::IgnoreCase)
+						|| BoneStr.Contains(TEXT("weak"), ESearchCase::IgnoreCase);
+					const bool bIsWeak = bCompWeak || bBoneWeak;
+
+					FShotgunDamageAccum& Accum = DamageByActor.FindOrAdd(HitActor);
+					Accum.TotalDamage += bIsWeak ? (SafePelletDmg * SafeWeakMult) : SafePelletDmg;
+					Accum.bHitWeakspot |= bIsWeak;
+
+					DebugColor = bIsWeak ? FColor::Yellow : FColor::Red;
+				}
+			}
+		}
+
+		if (bDrawDebug)
+		{
+			const FVector LineEnd = bHit ? Hit.ImpactPoint : TraceEnd;
+			DrawDebugLine(World, TraceStart, LineEnd, DebugColor, false, 0.35f, 0, 1.0f);
+		}
+	}
+
+	const FGameplayTag WeakspotTag = FGameplayTag::RequestGameplayTag(FName("Event.Hit.Weakspot"), false);
+	int32 DamagedCount = 0;
+
+	for (const TPair<AActor*, FShotgunDamageAccum>& Pair : DamageByActor)
+	{
+		if (!IsValid(Pair.Key) || Pair.Value.TotalDamage <= 0.0f)
+		{
+			continue;
+		}
+		const FGameplayTag EventTag = (Pair.Value.bHitWeakspot && WeakspotTag.IsValid()) ? WeakspotTag : FGameplayTag();
+		if (CFLF_ApplyDamageToTarget(Pair.Key, Pair.Value.TotalDamage, InstigatorActor, nullptr, EventTag))
+		{
+			++DamagedCount;
+			bOutHitAnyWeakspot |= Pair.Value.bHitWeakspot;
+		}
+	}
+
+	return DamagedCount;
+}
+
 // ----------------------------------------------------------------------------
 // 控制器后坐力单帧步进解算（带自动回正与玩家压枪防对抗保护）
 // ----------------------------------------------------------------------------
