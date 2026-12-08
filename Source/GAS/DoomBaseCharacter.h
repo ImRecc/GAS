@@ -14,6 +14,8 @@ class UStaticMeshComponent;
 class URainNightProfileData;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnCharacterDiedSignature, AActor*, DeadActor, AActor*, KillerActor);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FOnPlayerHealthChangedSignature, float, CurrentHealth, float, MaxHealth, float, DeltaHealth);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FOnPlayerDashChangedSignature, int32, CurrentDash, int32, MaxDash, float, RechargePercent);
 
 /**
  * 具有 GAS 架构与 Doom 风格机动核心的角色基类
@@ -92,6 +94,18 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "GAS|Combat")
 	FOnCharacterDiedSignature OnCharacterDied;
 
+	/** 玩家血量/最大血量变化多播委托（供 HUD 与受击屏效订阅） */
+	UPROPERTY(BlueprintAssignable, Category = "GAS|UI")
+	FOnPlayerHealthChangedSignature OnPlayerHealthChanged;
+
+	/** 玩家冲刺次数/上限变化多播委托（供 HUD 订阅） */
+	UPROPERTY(BlueprintAssignable, Category = "GAS|UI")
+	FOnPlayerDashChangedSignature OnPlayerDashChanged;
+
+	/** 主动向 HUD 广播一次当前血量与冲刺属性（用于控制器延迟初始化同步） */
+	UFUNCTION(BlueprintCallable, Category = "GAS|UI")
+	void BroadcastCurrentHUDAttributes();
+
 	// =========================================================================
 	// 雨夜氛围特效（受光浮尘小方块 + 纯材质同心相机雨幕，仅玩家控制角色生效）
 	// =========================================================================
@@ -158,8 +172,16 @@ protected:
 	/** 冲刺序列充能定时器句柄 */
 	FTimerHandle DashRechargeTimerHandle;
 
-	/** 监听 DashCount 属性变化的内部回调 */
+	/** 幂等绑定 ASC 属性变化委托（供冲刺充能与 HUD 事件推送共用） */
+	void BindHUDAttributeDelegates();
+
+	/** 监听 Health / MaxHealth 属性变化的内部回调 */
+	void OnHealthChanged(const FOnAttributeChangeData& Data);
+	void OnMaxHealthChanged(const FOnAttributeChangeData& Data);
+
+	/** 监听 DashCount / MaxDashCount 属性变化的内部回调 */
 	void OnDashCountChanged(const FOnAttributeChangeData& Data);
+	void OnMaxDashCountChanged(const FOnAttributeChangeData& Data);
 
 	/** 充能周期到达的处理函数 */
 	void HandleDashRechargeTick();

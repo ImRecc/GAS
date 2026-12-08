@@ -1095,6 +1095,13 @@ void UGASAudioSubsystem::NotifyCombatHit(
 			HitLocation,
 			InstigatorActor
 		);
+
+		const double Now = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0;
+		if (bIsWeakspot || (Now - LastHitFeedbackWorldTime) >= 0.035)
+		{
+			LastHitFeedbackWorldTime = Now;
+			OnPlayerCombatHitFeedback.Broadcast(bIsWeakspot, false);
+		}
 	}
 
 	if (IsPlayerOwnedActor(VictimActor))
@@ -1128,6 +1135,12 @@ void UGASAudioSubsystem::NotifyCombatKill(AActor* KillerActor, AActor* VictimAct
 	}
 
 	PlayGameplaySFX(EGASFeedbackEvent::KillConfirm, FVector::ZeroVector, KillerActor);
+
+	if (GetWorld())
+	{
+		LastHitFeedbackWorldTime = GetWorld()->GetTimeSeconds();
+	}
+	OnPlayerCombatHitFeedback.Broadcast(false, true);
 }
 
 void UGASAudioSubsystem::TriggerMusicDuck(const float HoldSeconds, const float DuckMultiplier)

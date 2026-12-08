@@ -70,16 +70,7 @@ void ADoomBaseCharacter::PossessedBy(AController* NewController)
 	if (AbilitySystemComponent)
 	{
 		AbilitySystemComponent->InitAbilityActorInfo(this, this);
-
-		// 绑定 DashCount 属性变化监听（仅单次绑定）
-		if (Attributes)
-		{
-			auto& Delegate = AbilitySystemComponent->GetGameplayAttributeValueChangeDelegate(Attributes->GetDashCountAttribute());
-			if (!Delegate.IsBoundToObject(this))
-			{
-				Delegate.AddUObject(this, &ADoomBaseCharacter::OnDashCountChanged);
-			}
-		}
+		BindHUDAttributeDelegates();
 
 		// 若配置了默认攻击技能卡带，自动赋予 ASC
 		if (DefaultAttackAbility && !AbilitySystemComponent->FindAbilitySpecFromClass(DefaultAttackAbility))
@@ -94,14 +85,7 @@ void ADoomBaseCharacter::BeginPlay()
 	Super::BeginPlay();
 
 	// 容错安全检查：确保在非 Controller 附身或客户端情况下也能监听到属性
-	if (AbilitySystemComponent && Attributes)
-	{
-		auto& Delegate = AbilitySystemComponent->GetGameplayAttributeValueChangeDelegate(Attributes->GetDashCountAttribute());
-		if (!Delegate.IsBoundToObject(this))
-		{
-			Delegate.AddUObject(this, &ADoomBaseCharacter::OnDashCountChanged);
-		}
-	}
+	BindHUDAttributeDelegates();
 
 	// 确保在 BeginPlay 时也尝试赋予攻击技能卡带（若尚未赋予）
 	if (DefaultAttackAbility && AbilitySystemComponent && !AbilitySystemComponent->FindAbilitySpecFromClass(DefaultAttackAbility))
@@ -384,6 +368,77 @@ void ADoomBaseCharacter::RestoreBallisticMovementParams()
 	bIsInBallisticArc = false;
 }
 
+void ADoomBaseCharacter::BindHUDAttributeDelegates()
+{
+	if (!AbilitySystemComponent || !Attributes)
+	{
+		return;
+	}
+
+	auto BindOnce = [this](const FGameplayAttribute& Attr, void (ADoomBaseCharacter::*Func)(const FOnAttributeChangeData&))
+	{
+		auto& Delegate = AbilitySystemComponent->GetGameplayAttributeValueChangeDelegate(Attr);
+		if (!Delegate.IsBoundToObject(this))
+		{
+			Delegate.AddUObject(this, Func);
+		}
+	};
+
+	BindOnce(Attributes->GetDashCountAttribute(), &ADoomBaseCharacter::OnDashCountChanged);
+	BindOnce(Attributes->GetMaxDashCountAttribute(), &ADoomBaseCharacter::OnMaxDashCountChanged);
+	BindOnce(Attributes->GetHealthAttribute(), &ADoomBaseCharacter::OnHealthChanged);
+	BindOnce(Attributes->GetMaxHealthAttribute(), &ADoomBaseCharacter::OnMaxHealthChanged);
+}
+
+void ADoomBaseCharacter::BroadcastCurrentHUDAttributes()
+{
+	if (!Attributes)
+	{
+		return;
+	}
+
+	OnPlayerHealthChanged.Broadcast(Attributes->GetHealth(), Attributes->GetMaxHealth(), 0.0f);
+	OnPlayerDashChanged.Broadcast(
+		FMath::FloorToInt(Attributes->GetDashCount()),
+		FMath::FloorToInt(Attributes->GetMaxDashCount()),
+		GetDashRechargePercent()
+	);
+}
+
+void ADoomBaseCharacter::OnHealthChanged(const FOnAttributeChangeData& Data)
+{
+	if (!Attributes)
+	{
+		return;
+	}
+
+	OnPlayerHealthChanged.Broadcast(Data.NewValue, Attributes->GetMaxHealth(), Data.NewValue - Data.OldValue);
+}
+
+void ADoomBaseCharacter::OnMaxHealthChanged(const FOnAttributeChangeData& Data)
+{
+	if (!Attributes)
+	{
+		return;
+	}
+
+	OnPlayerHealthChanged.Broadcast(Attributes->GetHealth(), Data.NewValue, 0.0f);
+}
+
+void ADoomBaseCharacter::OnMaxDashCountChanged(const FOnAttributeChangeData& Data)
+{
+	if (!Attributes)
+	{
+		return;
+	}
+
+	OnPlayerDashChanged.Broadcast(
+		FMath::FloorToInt(Attributes->GetDashCount()),
+		FMath::FloorToInt(Data.NewValue),
+		GetDashRechargePercent()
+	);
+}
+
 void ADoomBaseCharacter::OnDashCountChanged(const FOnAttributeChangeData& Data)
 {
 	if (!Attributes || !GetWorld())
@@ -406,12 +461,10 @@ void ADoomBaseCharacter::OnDashCountChanged(const FOnAttributeChangeData& Data)
 	if (CurrentDash >= MaxDash)
 	{
 		GetWorld()->GetTimerManager().ClearTimer(DashRechargeTimerHandle);
-		return;
 	}
-
-	// 冲刺次数不足，且当前没有定时器在跑，启动单格 1.4s 序列充能
-	if (!GetWorld()->GetTimerManager().IsTimerActive(DashRechargeTimerHandle))
+	else if (!GetWorld()->GetTimerManager().IsTimerActive(DashRechargeTimerHandle))
 	{
+		// 冲刺次数不足，且当前没有定时器在跑，启动单格 1.4s 序列充能
 		GetWorld()->GetTimerManager().SetTimer(
 			DashRechargeTimerHandle,
 			this,
@@ -420,6 +473,12 @@ void ADoomBaseCharacter::OnDashCountChanged(const FOnAttributeChangeData& Data)
 			false
 		);
 	}
+
+	OnPlayerDashChanged.Broadcast(
+		FMath::FloorToInt(CurrentDash),
+		FMath::FloorToInt(MaxDash),
+		GetDashRechargePercent()
+	);
 }
 
 void ADoomBaseCharacter::HandleDashRechargeTick()
@@ -437,6 +496,14 @@ void ADoomBaseCharacter::HandleDashRechargeTick()
 		float NewDash = FMath::Min(CurrentDash + 1.0f, MaxDash);
 		Attributes->SetDashCount(NewDash);
 		OnDashChargeRecharged(NewDash);
+
+		if (IsPlayerControlled())
+		{
+			if (UGASAudioSubsystem* AudioSub = GetWorld()->GetSubsystem<UGASAudioSubsystem>())
+			{
+				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DashReady, GetActorLocation(), this);
+			}
+		}
 	}
 
 	// 序列充能核心：若充满一格后依然小于上限（例如连续按了两次冲刺），无缝接着充下一格
@@ -454,6 +521,12 @@ void ADoomBaseCharacter::HandleDashRechargeTick()
 	{
 		GetWorld()->GetTimerManager().ClearTimer(DashRechargeTimerHandle);
 	}
+
+	OnPlayerDashChanged.Broadcast(
+		FMath::FloorToInt(Attributes->GetDashCount()),
+		FMath::FloorToInt(Attributes->GetMaxDashCount()),
+		GetDashRechargePercent()
+	);
 }
 
 float ADoomBaseCharacter::GetDashRechargePercent() const

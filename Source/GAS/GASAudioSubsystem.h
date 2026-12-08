@@ -223,6 +223,7 @@ public:
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnGASMusicStateChanged, EGASMusicState, NewState);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnPlayerCombatHitFeedback, bool, bIsWeakspot, bool, bIsKill);
 
 /** 托管的持续循环音效/VFX实例（供滑铲、贴墙滑行等有明确 Start/End 的持续状态安全启停与切材质） */
 USTRUCT()
@@ -260,6 +261,10 @@ public:
 	/** 当配乐状态变化时广播 */
 	UPROPERTY(BlueprintAssignable, Category = "GAS Audio|Events")
 	FOnGASMusicStateChanged OnMusicStateChanged;
+
+	/** 玩家攻击命中/弱点/击杀反馈多播委托（供 HUD 准星 HitMarker 订阅） */
+	UPROPERTY(BlueprintAssignable, Category = "GAS Audio|Events")
+	FOnPlayerCombatHitFeedback OnPlayerCombatHitFeedback;
 
 	/** 按 TrackId 播放或交叉淡变切换曲目；CrossfadeSeconds < 0 时使用配置默认值 */
 	UFUNCTION(BlueprintCallable, Category = "GAS Audio|Music")
@@ -436,4 +441,5 @@ private:
 	float CurrentTrackVolumeMultiplier = 1.0f;
 	bool bCurrentTrackHasLeadStem = false;
 	TSet<FName> ActiveMuffleReasons;
+	double LastHitFeedbackWorldTime = -1.0;
 };
