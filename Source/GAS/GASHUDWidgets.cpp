@@ -625,10 +625,25 @@ void UGASAmmoCounterWidget::UpdateAmmo(const FText& WeaponName, int32 CurrentAmm
 		if (CurrentAmmo < 0)
 		{
 			Text_Ammo->SetText(FText::FromString(TEXT("\u221E")));
+			Text_Ammo->SetColorAndOpacity(FSlateColor(NormalAmmoColor));
 		}
 		else
 		{
-			Text_Ammo->SetText(FText::FromString(FString::FromInt(CurrentAmmo)));
+			const FString AmmoText = (MaxAmmo > 0)
+				? FString::Printf(TEXT("%d / %d"), CurrentAmmo, MaxAmmo)
+				: FString::FromInt(CurrentAmmo);
+			Text_Ammo->SetText(FText::FromString(AmmoText));
+
+			FLinearColor TargetColor = NormalAmmoColor;
+			if (CurrentAmmo == 0)
+			{
+				TargetColor = EmptyAmmoColor;
+			}
+			else if (MaxAmmo > 0 && (static_cast<float>(CurrentAmmo) / static_cast<float>(MaxAmmo)) <= LowAmmoThreshold)
+			{
+				TargetColor = LowAmmoColor;
+			}
+			Text_Ammo->SetColorAndOpacity(FSlateColor(TargetColor));
 		}
 	}
 }

@@ -40,7 +40,9 @@ enum class EGASFeedbackEvent : uint8
 	WallSlideLoop		UMETA(DisplayName = "贴墙滑行循环 (Wall Slide Loop)"),
 	WeaponFire_Shotgun	UMETA(DisplayName = "Weapon Fire Shotgun (龙息喷)"),
 	WeaponFire_Rocket	UMETA(DisplayName = "Weapon Fire Rocket / Heavy Cannon (重炮发射)"),
-	DashReady			UMETA(DisplayName = "Dash Charge Ready (冲刺充能完毕)")
+	DashReady			UMETA(DisplayName = "Dash Charge Ready (冲刺充能完毕)"),
+	WeaponDryFire		UMETA(DisplayName = "Weapon Dry Fire / Empty Click (空枪咔哒)"),
+	PickupAmmo			UMETA(DisplayName = "Pickup Ammo (弹药拾取)")
 };
 
 /**

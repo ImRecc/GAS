@@ -319,6 +319,18 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "HUD|Ammo")
 	void UpdateAmmo(const FText& WeaponName, int32 CurrentAmmo, int32 MaxAmmo);
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD|Ammo", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float LowAmmoThreshold = 0.25f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD|Ammo")
+	FLinearColor NormalAmmoColor = FLinearColor(0.94f, 0.97f, 1.0f, 1.0f);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD|Ammo")
+	FLinearColor LowAmmoColor = FLinearColor(1.0f, 0.78f, 0.24f, 1.0f);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD|Ammo")
+	FLinearColor EmptyAmmoColor = FLinearColor(0.937f, 0.267f, 0.267f, 1.0f);
+
 protected:
 	virtual void NativeConstruct() override;
 
