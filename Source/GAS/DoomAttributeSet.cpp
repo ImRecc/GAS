@@ -11,8 +11,8 @@ UDoomAttributeSet::UDoomAttributeSet()
 	// 默认赋予健康的初始属性，确保任何新创建的角色（敌人/玩家）一出生就拥有 100 满血！
 	InitHealth(100.0f);
 	InitMaxHealth(100.0f);
-	InitJumpCount(2.0f);
-	InitMaxJumpCount(2.0f);
+	InitJumpCount(1.0f);
+	InitMaxJumpCount(1.0f);
 	InitDashCount(2.0f);
 	InitMaxDashCount(2.0f);
 }
