@@ -118,8 +118,10 @@ void ADoomBaseCharacter::Tick(float DeltaTime)
 	if (AbilitySystemComponent)
 	{
 		const FGameplayTag SlideTag = FGameplayTag::RequestGameplayTag(FName("Ability.CrouchSlide"), false);
+		const FGameplayTag CrouchSlideStateTag = FGameplayTag::RequestGameplayTag(FName("State.CrouchSliding"), false);
 		const FGameplayTag WallSlideTag = FGameplayTag::RequestGameplayTag(FName("State.Movement.WallSliding"), false);
 		if ((SlideTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(SlideTag))
+			|| (CrouchSlideStateTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(CrouchSlideStateTag))
 			|| (WallSlideTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(WallSlideTag)))
 		{
 			bSuppressFootsteps = true;

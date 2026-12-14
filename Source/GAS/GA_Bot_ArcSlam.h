@@ -66,7 +66,7 @@ public:
 
 	/** 是否绘制前摇、抛物线与砸地调试范围球 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Arc Slam|Debug")
-	bool bDrawDebug = true;
+	bool bDrawDebug = false;
 
 protected:
 	virtual void ActivateAbility(
