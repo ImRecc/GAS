@@ -50,6 +50,16 @@ void UDoomAttributeSet::PostGameplayEffectExecute(const FGameplayEffectModCallba
 			// Broadcast a GameplayEvent so Blueprints can react to death
 			if (AActor* OwningActor = GetOwningActor())
 			{
+				ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(OwningActor);
+				if (DoomChar)
+				{
+					if (DoomChar->bIsDead)
+					{
+						return;
+					}
+					DoomChar->bIsDead = true;
+				}
+
 				FGameplayTag DeathTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"));
 				FGameplayEventData Payload;
 				Payload.Instigator = Data.EffectSpec.GetEffectContext().GetOriginalInstigator();
@@ -57,20 +67,15 @@ void UDoomAttributeSet::PostGameplayEffectExecute(const FGameplayEffectModCallba
 
 				// 直接调用 Character 的死亡实现事件，省去蓝图监听 GameplayEvent 的繁琐
 				AActor* Killer = Payload.Instigator ? const_cast<AActor*>(Payload.Instigator.Get()) : nullptr;
-				if (ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(OwningActor))
+				if (DoomChar)
 				{
-					const bool bWasAlreadyDead = DoomChar->bIsDead;
-					DoomChar->bIsDead = true;
 					DoomChar->OnCharacterDeath(Killer);
 					DoomChar->OnCharacterDied.Broadcast(DoomChar, Killer);
 
-					if (!bWasAlreadyDead)
+					if (UGASAudioSubsystem* AudioSub = OwningActor->GetWorld() ? OwningActor->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
 					{
-						if (UGASAudioSubsystem* AudioSub = OwningActor->GetWorld() ? OwningActor->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
-						{
-							AudioSub->NotifyCombatKill(Killer, OwningActor);
-							AudioSub->StopAllManagedLoopsForActor(OwningActor, 0.1f);
-						}
+						AudioSub->NotifyCombatKill(Killer, OwningActor);
+						AudioSub->StopAllManagedLoopsForActor(OwningActor, 0.1f);
 					}
 				}
 

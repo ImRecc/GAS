@@ -388,6 +388,42 @@ public:
 		FVector& OutLaunchVelocity,
 		float& OutFlightTimeSeconds
 	);
+
+	/**
+	 * 空中踩怪弹反击退：安全区分地面 Character (LaunchCharacter) 与浮空单位 (阻尼速度脉冲)，跳过已死亡目标
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_ApplyKickBounceKnockback", Keywords = "Kick Bounce Knockback Stagger CFLF", HorizontalSpeed = "480.0", VerticalZ = "160.0"))
+	static bool CFLF_ApplyKickBounceKnockback(
+		AActor* VictimActor,
+		AActor* InstigatorActor,
+		float HorizontalSpeed = 480.0f,
+		float VerticalZ = 160.0f
+	);
+
+	/**
+	 * 玩家击杀触发死亡连锁殉爆：仅当 KillerActor != DeadBotActor 且为玩家阵营时引爆，使爆炸归属玩家从而炸伤周围敌怪
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_TriggerPlayerKillChainExplosion", Keywords = "Spider Kill Chain Explosion Kamikaze CFLF", Radius = "280.0", BaseDamage = "35.0", ImpulseStrength = "1100.0"))
+	static int32 CFLF_TriggerPlayerKillChainExplosion(
+		AActor* DeadBotActor,
+		AActor* KillerActor,
+		float Radius = 280.0f,
+		float BaseDamage = 35.0f,
+		float ImpulseStrength = 1100.0f
+	);
+
+	/**
+	 * 平滑将模型局部姿态对齐到当前地面法线坡度（仅倾斜 Mesh 组件，保持胶囊体垂直）
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_AlignMeshToFloorSlope", Keywords = "Spider Slope Align Mesh Floor Normal CFLF", InterpSpeed = "10.0", MaxTiltDeg = "35.0", BaseYawOffset = "-90.0"))
+	static void CFLF_AlignMeshToFloorSlope(
+		ACharacter* Character,
+		USceneComponent* MeshToTilt,
+		float DeltaTime,
+		float InterpSpeed = 10.0f,
+		float MaxTiltDeg = 35.0f,
+		float BaseYawOffset = -90.0f
+	);
 #pragma endregion
 
 #pragma region UI, VFX & Pickups

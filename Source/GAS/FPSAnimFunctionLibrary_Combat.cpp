@@ -2,7 +2,12 @@
 
 #include "FPSAnimFunctionLibrary.h"
 #include "DoomAttributeSet.h"
+#include "DoomBaseCharacter.h"
 #include "GASAudioSubsystem.h"
+#include "NiagaraFunctionLibrary.h"
+#include "NiagaraSystem.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "AbilitySystemBlueprintLibrary.h"
 #include "AbilitySystemComponent.h"
 #include "GameplayEffect.h"
@@ -658,4 +663,184 @@ void UFPSAnimFunctionLibrary::CFLF_StepSpringRecoil(
 	const FVector2D Delta = CurrentRecoilOffset - PrevOffset;
 	OutDeltaYawInput = Delta.X;
 	OutDeltaPitchInput = -Delta.Y;
+}
+
+// ----------------------------------------------------------------------------
+// 空中踩怪弹反击退 (CFLF_ApplyKickBounceKnockback)
+// ----------------------------------------------------------------------------
+bool UFPSAnimFunctionLibrary::CFLF_ApplyKickBounceKnockback(
+	AActor* VictimActor,
+	AActor* InstigatorActor,
+	float HorizontalSpeed,
+	float VerticalZ)
+{
+	if (!VictimActor || !InstigatorActor || VictimActor == InstigatorActor)
+	{
+		return false;
+	}
+
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(VictimActor))
+	{
+		if (DoomChar->bIsDead)
+		{
+			return false;
+		}
+	}
+
+	if (UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(VictimActor))
+	{
+		const FGameplayTag DeadTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"), false);
+		if (DeadTag.IsValid() && ASC->HasMatchingGameplayTag(DeadTag))
+		{
+			return false;
+		}
+	}
+
+	FVector PushDir = (VictimActor->GetActorLocation() - InstigatorActor->GetActorLocation()).GetSafeNormal2D();
+	if (PushDir.IsNearlyZero())
+	{
+		PushDir = InstigatorActor->GetActorForwardVector().GetSafeNormal2D();
+	}
+	if (PushDir.IsNearlyZero())
+	{
+		return false;
+	}
+
+	if (ACharacter* VictimChar = Cast<ACharacter>(VictimActor))
+	{
+		if (UCharacterMovementComponent* MoveComp = VictimChar->GetCharacterMovement())
+		{
+			if (MoveComp->MovementMode == MOVE_Flying)
+			{
+				FVector NewVel = MoveComp->Velocity * 0.25f + PushDir * FMath::Max(0.0f, HorizontalSpeed) + FVector(0.0f, 0.0f, VerticalZ * 0.4f);
+				MoveComp->Velocity = NewVel.GetClampedToMaxSize(900.0f);
+				return true;
+			}
+		}
+
+		VictimChar->LaunchCharacter(
+			PushDir * FMath::Max(0.0f, HorizontalSpeed) + FVector(0.0f, 0.0f, VerticalZ),
+			true,
+			true
+		);
+		return true;
+	}
+
+	return false;
+}
+
+// ----------------------------------------------------------------------------
+// 玩家击杀触发死亡连锁殉爆 (CFLF_TriggerPlayerKillChainExplosion)
+// ----------------------------------------------------------------------------
+int32 UFPSAnimFunctionLibrary::CFLF_TriggerPlayerKillChainExplosion(
+	AActor* DeadBotActor,
+	AActor* KillerActor,
+	float Radius,
+	float BaseDamage,
+	float ImpulseStrength)
+{
+	if (!DeadBotActor || !KillerActor || KillerActor == DeadBotActor)
+	{
+		return 0;
+	}
+
+	UWorld* World = DeadBotActor->GetWorld();
+	if (!World)
+	{
+		return 0;
+	}
+
+	// 仅在玩家击杀时触发连锁殉爆（主动自爆 Killer==Self 或 AI 互殴不触发二次引爆）
+	bool bKillerIsPlayer = false;
+	if (const UAbilitySystemComponent* KillerASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(KillerActor))
+	{
+		const FGameplayTag PlayerTag = FGameplayTag::RequestGameplayTag(FName("Team.Player"), false);
+		bKillerIsPlayer = PlayerTag.IsValid() && KillerASC->HasMatchingGameplayTag(PlayerTag);
+	}
+	if (!bKillerIsPlayer)
+	{
+		if (const APawn* KillerPawn = Cast<APawn>(KillerActor))
+		{
+			bKillerIsPlayer = KillerPawn->IsPlayerControlled();
+		}
+		else if (const APawn* InstPawn = KillerActor->GetInstigator())
+		{
+			bKillerIsPlayer = InstPawn->IsPlayerControlled();
+		}
+	}
+
+	if (!bKillerIsPlayer)
+	{
+		return 0;
+	}
+
+	const FVector Center = DeadBotActor->GetActorLocation();
+	if (UNiagaraSystem* VFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_ImpactSparks_Armor.NS_ImpactSparks_Armor")))
+	{
+		UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, VFX, Center, FRotator::ZeroRotator);
+	}
+
+	return CFLF_ExplodeRadialDamage(
+		DeadBotActor,
+		KillerActor,
+		Center,
+		Radius,
+		BaseDamage,
+		0.35f,
+		ImpulseStrength,
+		false
+	);
+}
+
+// ----------------------------------------------------------------------------
+// 平滑对齐模型到地面斜坡法线 (CFLF_AlignMeshToFloorSlope)
+// ----------------------------------------------------------------------------
+void UFPSAnimFunctionLibrary::CFLF_AlignMeshToFloorSlope(
+	ACharacter* Character,
+	USceneComponent* MeshToTilt,
+	float DeltaTime,
+	float InterpSpeed,
+	float MaxTiltDeg,
+	float BaseYawOffset)
+{
+	if (!Character || !MeshToTilt || DeltaTime <= KINDA_SMALL_NUMBER)
+	{
+		return;
+	}
+
+	FVector FloorNormal = FVector::UpVector;
+	if (const UCharacterMovementComponent* MoveComp = Character->GetCharacterMovement())
+	{
+		if (MoveComp->IsMovingOnGround() && MoveComp->CurrentFloor.bBlockingHit)
+		{
+			const FVector HitNorm = MoveComp->CurrentFloor.HitResult.ImpactNormal.GetSafeNormal();
+			if (!HitNorm.IsNearlyZero())
+			{
+				const float MaxRad = FMath::DegreesToRadians(FMath::Clamp(MaxTiltDeg, 0.0f, 75.0f));
+				const float CosAngle = FMath::Clamp(FVector::DotProduct(FVector::UpVector, HitNorm), -1.0f, 1.0f);
+				const float Angle = FMath::Acos(CosAngle);
+				if (Angle > MaxRad && Angle > KINDA_SMALL_NUMBER)
+				{
+					const FVector Axis = FVector::CrossProduct(FVector::UpVector, HitNorm).GetSafeNormal();
+					FloorNormal = FQuat(Axis, MaxRad).RotateVector(FVector::UpVector);
+				}
+				else
+				{
+					FloorNormal = HitNorm;
+				}
+			}
+		}
+	}
+
+	FVector ActorFwd2D = Character->GetActorForwardVector().GetSafeNormal2D();
+	if (ActorFwd2D.IsNearlyZero())
+	{
+		ActorFwd2D = FVector::ForwardVector;
+	}
+
+	const FMatrix SlopeWorldMat = FRotationMatrix::MakeFromZX(FloorNormal, ActorFwd2D);
+	const FQuat SlopeLocalQuat = Character->GetActorTransform().InverseTransformRotation(SlopeWorldMat.ToQuat());
+	const FRotator DesiredRelRot = (SlopeLocalQuat * FQuat(FRotator(0.0f, BaseYawOffset, 0.0f))).Rotator();
+	const FRotator Smoothed = FMath::RInterpTo(MeshToTilt->GetRelativeRotation(), DesiredRelRot, DeltaTime, FMath::Max(0.1f, InterpSpeed));
+	MeshToTilt->SetRelativeRotation(Smoothed);
 }

@@ -50,6 +50,24 @@ namespace
 		return false;
 	}
 
+	bool IsPlayerWeaponAudioEvent(const EGASFeedbackEvent EventType)
+	{
+		switch (EventType)
+		{
+		case EGASFeedbackEvent::WeaponFire_Light:
+		case EGASFeedbackEvent::WeaponFire_Med:
+		case EGASFeedbackEvent::WeaponFire_Heavy:
+		case EGASFeedbackEvent::WeaponFire_Shotgun:
+		case EGASFeedbackEvent::WeaponFire_Rocket:
+		case EGASFeedbackEvent::WeaponCharge:
+		case EGASFeedbackEvent::WeaponReload:
+		case EGASFeedbackEvent::WeaponDryFire:
+			return true;
+		default:
+			return false;
+		}
+	}
+
 	void ResolveFactionFlags(const AActor* Actor, bool& bOutIsPlayer, bool& bOutIsEnemy)
 	{
 		bOutIsPlayer = false;
@@ -927,7 +945,10 @@ bool UGASAudioSubsystem::PlaySurfaceFeedback(
 		const float MaxP = FMath::Max(Entry.PitchMin, Entry.PitchMax);
 		const float Pitch = FMath::Clamp(FMath::FRandRange(MinP, MaxP) * FMath::Max(0.1f, PitchScale), 0.2f, 3.0f);
 
-		if (Entry.bIs2D)
+		const bool bPlayAs2D = Entry.bIs2D
+			|| (IsPlayerWeaponAudioEvent(EventType) && IsPlayerOwnedActor(ContextActor));
+
+		if (bPlayAs2D)
 		{
 			UGameplayStatics::PlaySound2D(World, ChosenSound, Vol, Pitch, 0.0f, Entry.ConcurrencyOverride, nullptr, false);
 		}
