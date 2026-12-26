@@ -246,6 +246,16 @@ def update_feedback_master(waves):
     if ev_land is not None:
         upserts.append(_make_row(
             ev_land,
+            surf_default,
+            [waves["SFX_Land_Concrete_01"]],
+            atten=sa_footstep,
+            conc=sconc_foot,
+            vol=1.0,
+            pmin=0.92,
+            pmax=1.06,
+        ))
+        upserts.append(_make_row(
+            ev_land,
             surf_concrete,
             [waves["SFX_Land_Concrete_01"]],
             atten=sa_footstep,
@@ -391,6 +401,7 @@ def update_feedback_master(waves):
             pmax=1.04,
         ))
 
+    ev_slide_loop = get_ev("SLIDE_LOOP")
     upsert_map = {_row_key(r): r for r in upserts}
     merged = []
     seen_keys = set()
@@ -400,6 +411,16 @@ def update_feedback_master(waves):
             merged.append(upsert_map[rk])
             seen_keys.add(rk)
         else:
+            if (
+                ev_slide_loop is not None
+                and int(r.get_editor_property("event_type").value) == int(ev_slide_loop.value)
+                and int(r.get_editor_property("surface_type").value) != int(surf_default.value)
+            ):
+                ent = r.get_editor_property("entry")
+                snds = list(ent.get_editor_property("sound_variations") or [])
+                vfx_obj = ent.get_editor_property("vfx")
+                if not any(snds) and not vfx_obj:
+                    continue
             merged.append(r)
     for rk, r in upsert_map.items():
         if rk not in seen_keys:

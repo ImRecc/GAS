@@ -42,7 +42,11 @@ enum class EGASFeedbackEvent : uint8
 	WeaponFire_Rocket	UMETA(DisplayName = "Weapon Fire Rocket / Heavy Cannon (重炮发射)"),
 	DashReady			UMETA(DisplayName = "Dash Charge Ready (冲刺充能完毕)"),
 	WeaponDryFire		UMETA(DisplayName = "Weapon Dry Fire / Empty Click (空枪咔哒)"),
-	PickupAmmo			UMETA(DisplayName = "Pickup Ammo (弹药拾取)")
+	PickupAmmo			UMETA(DisplayName = "Pickup Ammo (弹药拾取)"),
+	GrappleLock			UMETA(DisplayName = "Grapple Lock-On (2D 绿点锁定)"),
+	GrappleFire			UMETA(DisplayName = "Grapple Fire (2D 发射抽射)"),
+	GrappleReelLoop		UMETA(DisplayName = "Grapple Reel Loop (高速收绳循环)"),
+	GrappleRelease		UMETA(DisplayName = "Grapple Release / Vault Pop (高抛破风)")
 };
 
 /**

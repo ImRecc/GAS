@@ -4,9 +4,11 @@
 #include "GameFramework/Character.h"
 #include "AbilitySystemInterface.h"
 #include "GameplayEffectTypes.h"
+#include "Kismet/KismetMathLibrary.h"
 #include "DoomBaseCharacter.generated.h"
 
 class UAbilitySystemComponent;
+class UCameraComponent;
 class UDoomAttributeSet;
 class UGameplayAbility;
 class UNiagaraComponent;
@@ -142,6 +144,25 @@ public:
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "VFX|RainNight")
 	void RefreshAtmosphereVFX();
 
+	// =========================================================================
+	// 钩爪程序化第一人称手感桥接（零手 K 动画：手臂弹簧 + 镜头 Roll + FOV 联动）
+	// =========================================================================
+
+	UFUNCTION(BlueprintCallable, Category = "GAS|Feedback")
+	void TriggerProceduralGrappleImpulse(FVector LocalArmsOffsetImpulseCm, FRotator LocalArmsRotImpulseDeg, float CameraRollImpulseDeg, float ReturnTimeSec = 0.24f);
+
+	UFUNCTION(BlueprintCallable, Category = "GAS|Feedback")
+	void SetProceduralCameraRollTarget(float TargetRollDeg, float InterpSpeed = 10.0f);
+
+	UFUNCTION(BlueprintCallable, Category = "GAS|Feedback")
+	void RequestTargetFOV(float NewTargetFOV, float InterpSpeed = 10.0f);
+
+	UFUNCTION(BlueprintPure, Category = "GAS|Feedback")
+	UCameraComponent* GetFirstPersonCameraComponent() const;
+
+	UFUNCTION(BlueprintPure, Category = "GAS|Feedback")
+	USkeletalMeshComponent* GetFirstPersonArmsMeshComponent() const;
+
 protected:
 	virtual void PossessedBy(AController* NewController) override;
 	virtual void BeginPlay() override;
@@ -194,4 +215,25 @@ protected:
 
 	/** 自动脚步累计移动距离（厘米） */
 	float AccumulatedFootstepDistanceCm = 0.0f;
+
+	/** 钩爪程序化第一人称手臂/镜头弹簧状态 */
+	void EnsureProceduralFPCaches();
+
+	mutable TWeakObjectPtr<UCameraComponent> CachedFPCamera;
+	mutable TWeakObjectPtr<USkeletalMeshComponent> CachedFPArmsMesh;
+	bool bHasCachedArmsBaseTransform = false;
+	FVector CachedArmsBaseRelLoc = FVector::ZeroVector;
+	FRotator CachedArmsBaseRelRot = FRotator::ZeroRotator;
+	bool bHasCachedCameraBaseRoll = false;
+	float CachedCameraBaseRelRoll = 0.0f;
+
+	bool bGrappleProceduralActive = false;
+	FVector GrappleArmsOffsetLoc = FVector::ZeroVector;
+	FVector GrappleArmsOffsetRotVec = FVector::ZeroVector; // X=Pitch, Y=Yaw, Z=Roll
+	FVectorSpringState GrappleArmsLocSpring;
+	FVectorSpringState GrappleArmsRotSpring;
+	float GrappleArmsReturnTimeSec = 0.24f;
+	float CurrentProceduralCameraRollDeg = 0.0f;
+	float TargetProceduralCameraRollDeg = 0.0f;
+	float CameraRollInterpSpeed = 10.0f;
 };

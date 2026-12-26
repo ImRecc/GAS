@@ -8,10 +8,13 @@
 #include "NiagaraSystem.h"
 #include "RainNightProfileData.h"
 #include "Components/StaticMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Camera/CameraComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Engine/CollisionProfile.h"
 #include "Engine/StaticMesh.h"
 #include "Materials/MaterialInterface.h"
+#include "UObject/UnrealType.h"
 
 ADoomBaseCharacter::ADoomBaseCharacter()
 {
@@ -100,6 +103,81 @@ void ADoomBaseCharacter::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
 
+	// 1. 钩爪程序化第一人称手臂/镜头弹簧（非激活时零开销）
+	if (bGrappleProceduralActive)
+	{
+		const float SafeDt = FMath::Clamp(DeltaTime, 0.0005f, 0.033f);
+		const float SafeReturn = FMath::Clamp(GrappleArmsReturnTimeSec, 0.08f, 1.0f);
+		constexpr float Zeta = 0.85f;
+		const float OmegaN = 4.0f / (Zeta * SafeReturn);
+		const float Stiffness = OmegaN * OmegaN;
+
+		GrappleArmsOffsetLoc = UKismetMathLibrary::VectorSpringInterp(
+			GrappleArmsOffsetLoc, FVector::ZeroVector, GrappleArmsLocSpring, Stiffness, Zeta, SafeDt, 1.0f);
+		GrappleArmsOffsetRotVec = UKismetMathLibrary::VectorSpringInterp(
+			GrappleArmsOffsetRotVec, FVector::ZeroVector, GrappleArmsRotSpring, Stiffness, Zeta, SafeDt, 1.0f);
+		CurrentProceduralCameraRollDeg = FMath::FInterpTo(
+			CurrentProceduralCameraRollDeg, TargetProceduralCameraRollDeg, SafeDt, CameraRollInterpSpeed);
+
+		if (USkeletalMeshComponent* ArmsMesh = GetFirstPersonArmsMeshComponent())
+		{
+			if (bHasCachedArmsBaseTransform)
+			{
+				ArmsMesh->SetRelativeLocation(CachedArmsBaseRelLoc + GrappleArmsOffsetLoc);
+				ArmsMesh->SetRelativeRotation(
+					CachedArmsBaseRelRot + FRotator(GrappleArmsOffsetRotVec.X, GrappleArmsOffsetRotVec.Y, GrappleArmsOffsetRotVec.Z));
+			}
+		}
+
+		if (UCameraComponent* FPCam = GetFirstPersonCameraComponent())
+		{
+			if (bHasCachedCameraBaseRoll)
+			{
+				FRotator CamRelRot = FPCam->GetRelativeRotation();
+				CamRelRot.Roll = CachedCameraBaseRelRoll + CurrentProceduralCameraRollDeg;
+				FPCam->SetRelativeRotation(CamRelRot);
+			}
+		}
+
+		const bool bArmsSettled =
+			GrappleArmsOffsetLoc.IsNearlyZero(0.01f) &&
+			GrappleArmsLocSpring.Velocity.IsNearlyZero(0.05f) &&
+			GrappleArmsOffsetRotVec.IsNearlyZero(0.01f) &&
+			GrappleArmsRotSpring.Velocity.IsNearlyZero(0.05f);
+		const bool bRollSettled =
+			FMath::IsNearlyZero(TargetProceduralCameraRollDeg, 0.01f) &&
+			FMath::IsNearlyZero(CurrentProceduralCameraRollDeg, 0.01f);
+
+		if (bArmsSettled && bRollSettled)
+		{
+			GrappleArmsOffsetLoc = FVector::ZeroVector;
+			GrappleArmsOffsetRotVec = FVector::ZeroVector;
+			GrappleArmsLocSpring = FVectorSpringState();
+			GrappleArmsRotSpring = FVectorSpringState();
+			CurrentProceduralCameraRollDeg = 0.0f;
+			TargetProceduralCameraRollDeg = 0.0f;
+			bGrappleProceduralActive = false;
+
+			if (USkeletalMeshComponent* ArmsMesh = GetFirstPersonArmsMeshComponent())
+			{
+				if (bHasCachedArmsBaseTransform)
+				{
+					ArmsMesh->SetRelativeLocation(CachedArmsBaseRelLoc);
+					ArmsMesh->SetRelativeRotation(CachedArmsBaseRelRot);
+				}
+			}
+			if (UCameraComponent* FPCam = GetFirstPersonCameraComponent())
+			{
+				if (bHasCachedCameraBaseRoll)
+				{
+					FRotator CamRelRot = FPCam->GetRelativeRotation();
+					CamRelRot.Roll = CachedCameraBaseRelRoll;
+					FPCam->SetRelativeRotation(CamRelRot);
+				}
+			}
+		}
+	}
+
 	if (!bEnableAutoFootsteps || bIsDead || (bAutoFootstepsPlayerOnly && !IsPlayerControlled()))
 	{
 		return;
@@ -120,9 +198,11 @@ void ADoomBaseCharacter::Tick(float DeltaTime)
 		const FGameplayTag SlideTag = FGameplayTag::RequestGameplayTag(FName("Ability.CrouchSlide"), false);
 		const FGameplayTag CrouchSlideStateTag = FGameplayTag::RequestGameplayTag(FName("State.CrouchSliding"), false);
 		const FGameplayTag WallSlideTag = FGameplayTag::RequestGameplayTag(FName("State.Movement.WallSliding"), false);
+		const FGameplayTag GrapplingTag = FGameplayTag::RequestGameplayTag(FName("State.Movement.Grappling"), false);
 		if ((SlideTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(SlideTag))
 			|| (CrouchSlideStateTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(CrouchSlideStateTag))
-			|| (WallSlideTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(WallSlideTag)))
+			|| (WallSlideTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(WallSlideTag))
+			|| (GrapplingTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(GrapplingTag)))
 		{
 			bSuppressFootsteps = true;
 		}
@@ -572,5 +652,143 @@ void ADoomBaseCharacter::ResetDashRechargeTimer()
 			FMath::Max(DashRechargeInterval, 0.05f),
 			false
 		);
+	}
+}
+
+UCameraComponent* ADoomBaseCharacter::GetFirstPersonCameraComponent() const
+{
+	if (!CachedFPCamera.IsValid())
+	{
+		CachedFPCamera = FindComponentByClass<UCameraComponent>();
+	}
+	return CachedFPCamera.Get();
+}
+
+USkeletalMeshComponent* ADoomBaseCharacter::GetFirstPersonArmsMeshComponent() const
+{
+	if (!CachedFPArmsMesh.IsValid())
+	{
+		USkeletalMeshComponent* Fallback = nullptr;
+		TInlineComponentArray<USkeletalMeshComponent*> SkelComps(this);
+		for (USkeletalMeshComponent* Comp : SkelComps)
+		{
+			if (!Comp || Comp == GetMesh())
+			{
+				continue;
+			}
+			if (Comp->GetName().Contains(TEXT("arms"), ESearchCase::IgnoreCase))
+			{
+				CachedFPArmsMesh = Comp;
+				break;
+			}
+			if (!Fallback)
+			{
+				Fallback = Comp;
+			}
+		}
+		if (!CachedFPArmsMesh.IsValid() && Fallback)
+		{
+			CachedFPArmsMesh = Fallback;
+		}
+	}
+	return CachedFPArmsMesh.Get();
+}
+
+void ADoomBaseCharacter::EnsureProceduralFPCaches()
+{
+	if (!bHasCachedArmsBaseTransform)
+	{
+		if (USkeletalMeshComponent* ArmsMesh = GetFirstPersonArmsMeshComponent())
+		{
+			CachedArmsBaseRelLoc = ArmsMesh->GetRelativeLocation();
+			CachedArmsBaseRelRot = ArmsMesh->GetRelativeRotation();
+			bHasCachedArmsBaseTransform = true;
+		}
+	}
+	if (!bHasCachedCameraBaseRoll)
+	{
+		if (UCameraComponent* FPCam = GetFirstPersonCameraComponent())
+		{
+			CachedCameraBaseRelRoll = FPCam->GetRelativeRotation().Roll;
+			bHasCachedCameraBaseRoll = true;
+		}
+	}
+}
+
+void ADoomBaseCharacter::TriggerProceduralGrappleImpulse(
+	FVector LocalArmsOffsetImpulseCm,
+	FRotator LocalArmsRotImpulseDeg,
+	float CameraRollImpulseDeg,
+	float ReturnTimeSec)
+{
+	EnsureProceduralFPCaches();
+
+	GrappleArmsReturnTimeSec = FMath::Clamp(ReturnTimeSec, 0.08f, 1.0f);
+	constexpr float Zeta = 0.85f;
+	const float OmegaN = 4.0f / (Zeta * GrappleArmsReturnTimeSec);
+	const float VelScale = OmegaN * 2.5f;
+
+	GrappleArmsLocSpring.Velocity += LocalArmsOffsetImpulseCm * VelScale;
+	GrappleArmsRotSpring.Velocity += FVector(LocalArmsRotImpulseDeg.Pitch, LocalArmsRotImpulseDeg.Yaw, LocalArmsRotImpulseDeg.Roll) * VelScale;
+	GrappleArmsLocSpring.Velocity = GrappleArmsLocSpring.Velocity.GetClampedToMaxSize(180.0f);
+	GrappleArmsRotSpring.Velocity = GrappleArmsRotSpring.Velocity.GetClampedToMaxSize(360.0f);
+
+	CurrentProceduralCameraRollDeg = FMath::Clamp(CurrentProceduralCameraRollDeg + CameraRollImpulseDeg, -6.0f, 6.0f);
+	bGrappleProceduralActive = true;
+}
+
+void ADoomBaseCharacter::SetProceduralCameraRollTarget(float TargetRollDeg, float InterpSpeed)
+{
+	EnsureProceduralFPCaches();
+	TargetProceduralCameraRollDeg = FMath::Clamp(TargetRollDeg, -6.0f, 6.0f);
+	CameraRollInterpSpeed = FMath::Max(1.0f, InterpSpeed);
+	bGrappleProceduralActive = true;
+}
+
+void ADoomBaseCharacter::RequestTargetFOV(float NewTargetFOV, float InterpSpeed)
+{
+	if (UFunction* Fn = FindFunction(FName(TEXT("F_SetTargetFOV"))))
+	{
+		uint8* ParamBuf = static_cast<uint8*>(FMemory_Alloca(Fn->ParmsSize));
+		FMemory::Memzero(ParamBuf, Fn->ParmsSize);
+		for (TFieldIterator<FProperty> It(Fn); It && (It->PropertyFlags & CPF_Parm); ++It)
+		{
+			It->InitializeValue_InContainer(ParamBuf);
+			if (It->GetFName() == FName(TEXT("NewTargetFOV")))
+			{
+				if (const FDoubleProperty* DP = CastField<FDoubleProperty>(*It))
+				{
+					DP->SetPropertyValue_InContainer(ParamBuf, static_cast<double>(NewTargetFOV));
+				}
+				else if (const FFloatProperty* FP = CastField<FFloatProperty>(*It))
+				{
+					FP->SetPropertyValue_InContainer(ParamBuf, NewTargetFOV);
+				}
+			}
+			else if (It->GetFName() == FName(TEXT("NewInterpSpeed")))
+			{
+				if (const FDoubleProperty* DP = CastField<FDoubleProperty>(*It))
+				{
+					DP->SetPropertyValue_InContainer(ParamBuf, static_cast<double>(InterpSpeed));
+				}
+				else if (const FFloatProperty* FP = CastField<FFloatProperty>(*It))
+				{
+					FP->SetPropertyValue_InContainer(ParamBuf, InterpSpeed);
+				}
+			}
+		}
+
+		ProcessEvent(Fn, ParamBuf);
+
+		for (TFieldIterator<FProperty> It(Fn); It && (It->PropertyFlags & CPF_Parm); ++It)
+		{
+			It->DestroyValue_InContainer(ParamBuf);
+		}
+		return;
+	}
+
+	if (UCameraComponent* FPCam = GetFirstPersonCameraComponent())
+	{
+		FPCam->SetFieldOfView(NewTargetFOV);
 	}
 }

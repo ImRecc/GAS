@@ -384,6 +384,12 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "HUD")
 	void SetCrosshairVisible(bool bVisible);
 
+	/** 向外环头盔护目镜弹簧层注入瞬态惯性冲量（供钩爪发射/高抛反馈复用） */
+	UFUNCTION(BlueprintCallable, Category = "HUD|VisorSway")
+	void AddVisorImpulse(FVector2D LinearVelocityPx, float RollVelocityDeg = 0.0f);
+
+	static void TriggerVisorImpulseForWorld(const UWorld* World, FVector2D LinearVelocityPx, float RollVelocityDeg = 0.0f);
+
 	// --- 外环头盔惯性弹簧晃动（绝对不晃动中心准星） ---
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD|VisorSway")
 	bool bEnableHUDSway = true;
@@ -429,6 +435,7 @@ public:
 
 protected:
 	virtual void NativeConstruct() override;
+	virtual void NativeDestruct() override;
 	virtual void NativeTick(const FGeometry& MyGeometry, float InDeltaTime) override;
 
 	UPROPERTY(meta = (BindWidget))
@@ -453,4 +460,53 @@ private:
 	float LastFallingSpeedZ = 0.0f;
 	FVector CurrentSwayVec = FVector::ZeroVector;
 	FVectorSpringState SwaySpringState;
+
+	static TArray<TWeakObjectPtr<UGASMainHUDWidget>> ActiveMainHUDWidgets;
+};
+
+/**
+ * 只狼式二段式钩爪锁定准星 (W_GrappleHUD)
+ * 纯矢量 Slate 绘制，零贴图依赖，任意分辨率清晰锐利：
+ * - 外围感知态：暗青色空心菱形 + 微弱外圈
+ * - 绿点锁定态：亮翡翠绿向心收缩聚焦环 + 四角锁框 + 双层菱形 + [F] 提示
+ * - 牵引中：紧缩脉冲白绿锁定标记
+ */
+UCLASS()
+class GAS_API UGASGrappleReticleWidget : public UUserWidget
+{
+	GENERATED_BODY()
+
+public:
+	UGASGrappleReticleWidget(const FObjectInitializer& ObjectInitializer);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD|Grapple")
+	FLinearColor PeripheralColor = FLinearColor(0.28f, 0.85f, 0.78f, 0.50f);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD|Grapple")
+	FLinearColor LockedColor = FLinearColor(0.10f, 1.0f, 0.45f, 0.96f);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD|Grapple")
+	FLinearColor GrapplingColor = FLinearColor(0.75f, 1.0f, 0.86f, 0.98f);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD|Grapple")
+	FString KeyPromptLabel = TEXT("[F]");
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD|Grapple", meta = (ClampMin = "0.05"))
+	float LockContractDurationSec = 0.14f;
+
+protected:
+	virtual void NativeTick(const FGeometry& MyGeometry, float InDeltaTime) override;
+	virtual int32 NativePaint(
+		const FPaintArgs& Args,
+		const FGeometry& AllottedGeometry,
+		const FSlateRect& MyCullingRect,
+		FSlateWindowElementList& OutDrawElements,
+		int32 LayerId,
+		const FWidgetStyle& InWidgetStyle,
+		bool bParentEnabled) const override;
+
+private:
+	double LastSeenLockAcquireTime = -10.0;
+	float LockContractAlpha = 0.0f; // 1.0 -> 0.0 快速向心收缩
+	float PulseTime = 0.0f;
 };

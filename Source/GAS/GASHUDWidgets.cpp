@@ -2,7 +2,10 @@
 
 #include "GASHUDWidgets.h"
 #include "DoomBaseCharacter.h"
+#include "GrappleAnchorSubsystem.h"
 #include "Blueprint/WidgetLayoutLibrary.h"
+#include "Rendering/DrawElements.h"
+#include "Styling/CoreStyle.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Components/Border.h"
 #include "Components/Image.h"
@@ -652,9 +655,14 @@ void UGASAmmoCounterWidget::UpdateAmmo(const FText& WeaponName, int32 CurrentAmm
 // UGASMainHUDWidget
 // ============================================================================
 
+TArray<TWeakObjectPtr<UGASMainHUDWidget>> UGASMainHUDWidget::ActiveMainHUDWidgets;
+
 void UGASMainHUDWidget::NativeConstruct()
 {
 	Super::NativeConstruct();
+
+	ActiveMainHUDWidgets.RemoveAll([](const TWeakObjectPtr<UGASMainHUDWidget>& Ptr) { return !Ptr.IsValid(); });
+	ActiveMainHUDWidgets.AddUnique(this);
 
 	bHasLastControlRot = false;
 	LastControlRot = FRotator::ZeroRotator;
@@ -662,6 +670,37 @@ void UGASMainHUDWidget::NativeConstruct()
 	LastFallingSpeedZ = 0.0f;
 	CurrentSwayVec = FVector::ZeroVector;
 	SwaySpringState = FVectorSpringState();
+}
+
+void UGASMainHUDWidget::NativeDestruct()
+{
+	ActiveMainHUDWidgets.Remove(this);
+	Super::NativeDestruct();
+}
+
+void UGASMainHUDWidget::AddVisorImpulse(FVector2D LinearVelocityPx, float RollVelocityDeg)
+{
+	SwaySpringState.Velocity.X += LinearVelocityPx.X * HUDSwayStrength;
+	SwaySpringState.Velocity.Y += LinearVelocityPx.Y * HUDSwayStrength;
+	SwaySpringState.Velocity.Z += RollVelocityDeg * HUDSwayStrength;
+}
+
+void UGASMainHUDWidget::TriggerVisorImpulseForWorld(const UWorld* World, FVector2D LinearVelocityPx, float RollVelocityDeg)
+{
+	if (!World)
+	{
+		return;
+	}
+	for (const TWeakObjectPtr<UGASMainHUDWidget>& Ptr : ActiveMainHUDWidgets)
+	{
+		if (UGASMainHUDWidget* HUD = Ptr.Get())
+		{
+			if (HUD->GetWorld() == World)
+			{
+				HUD->AddVisorImpulse(LinearVelocityPx, RollVelocityDeg);
+			}
+		}
+	}
 }
 
 void UGASMainHUDWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
@@ -837,4 +876,217 @@ void UGASMainHUDWidget::SetCrosshairVisible(bool bVisible)
 	{
 		W_Crosshair->SetVisibility(bVisible ? ESlateVisibility::HitTestInvisible : ESlateVisibility::Collapsed);
 	}
+}
+
+// ============================================================================
+// UGASGrappleReticleWidget (只狼式矢量绿点锁定准星)
+// ============================================================================
+
+namespace GrappleReticleDraw
+{
+	void DrawCircle(
+		FSlateWindowElementList& OutDrawElements,
+		int32 LayerId,
+		const FPaintGeometry& PaintGeom,
+		const FVector2f& Center,
+		float Radius,
+		int32 Segments,
+		const FLinearColor& Color,
+		float Thickness)
+	{
+		TArray<FVector2f> Points;
+		Points.Reserve(Segments + 1);
+		for (int32 i = 0; i <= Segments; ++i)
+		{
+			const float Angle = (static_cast<float>(i) / static_cast<float>(Segments)) * 2.0f * PI;
+			Points.Add(Center + FVector2f(FMath::Cos(Angle) * Radius, FMath::Sin(Angle) * Radius));
+		}
+		FSlateDrawElement::MakeLines(OutDrawElements, LayerId, PaintGeom, MoveTemp(Points), ESlateDrawEffect::None, Color, true, Thickness);
+	}
+
+	void DrawDiamond(
+		FSlateWindowElementList& OutDrawElements,
+		int32 LayerId,
+		const FPaintGeometry& PaintGeom,
+		const FVector2f& Center,
+		float Radius,
+		const FLinearColor& Color,
+		float Thickness)
+	{
+		TArray<FVector2f> Points = {
+			Center + FVector2f(0.0f, -Radius),
+			Center + FVector2f(Radius, 0.0f),
+			Center + FVector2f(0.0f, Radius),
+			Center + FVector2f(-Radius, 0.0f),
+			Center + FVector2f(0.0f, -Radius)
+		};
+		FSlateDrawElement::MakeLines(OutDrawElements, LayerId, PaintGeom, MoveTemp(Points), ESlateDrawEffect::None, Color, true, Thickness);
+	}
+
+	void DrawCornerBrackets(
+		FSlateWindowElementList& OutDrawElements,
+		int32 LayerId,
+		const FPaintGeometry& PaintGeom,
+		const FVector2f& Center,
+		float HalfExtent,
+		float ArmLen,
+		const FLinearColor& Color,
+		float Thickness)
+	{
+		const FVector2f Signs[4] = {
+			FVector2f(-1.0f, -1.0f),
+			FVector2f(1.0f, -1.0f),
+			FVector2f(1.0f, 1.0f),
+			FVector2f(-1.0f, 1.0f)
+		};
+		for (const FVector2f& S : Signs)
+		{
+			const FVector2f Corner = Center + FVector2f(S.X * HalfExtent, S.Y * HalfExtent);
+			TArray<FVector2f> Seg = {
+				Corner + FVector2f(-S.X * ArmLen, 0.0f),
+				Corner,
+				Corner + FVector2f(0.0f, -S.Y * ArmLen)
+			};
+			FSlateDrawElement::MakeLines(OutDrawElements, LayerId, PaintGeom, MoveTemp(Seg), ESlateDrawEffect::None, Color, true, Thickness);
+		}
+	}
+}
+
+UGASGrappleReticleWidget::UGASGrappleReticleWidget(const FObjectInitializer& ObjectInitializer)
+	: Super(ObjectInitializer)
+{
+	SetVisibility(ESlateVisibility::HitTestInvisible);
+}
+
+void UGASGrappleReticleWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
+{
+	Super::NativeTick(MyGeometry, InDeltaTime);
+
+	const float Dt = FMath::Clamp(FApp::GetDeltaTime(), 0.001f, 0.05f);
+	PulseTime += Dt;
+
+	if (const UWorld* World = GetWorld())
+	{
+		if (const UGrappleAnchorSubsystem* Subsystem = World->GetSubsystem<UGrappleAnchorSubsystem>())
+		{
+			const double AcquireTime = Subsystem->GetLastLockAcquireTime();
+			if (AcquireTime > LastSeenLockAcquireTime + KINDA_SMALL_NUMBER)
+			{
+				LastSeenLockAcquireTime = AcquireTime;
+				LockContractAlpha = 1.0f;
+			}
+		}
+	}
+
+	if (LockContractAlpha > 0.0f)
+	{
+		const float SafeDur = FMath::Max(0.05f, LockContractDurationSec);
+		LockContractAlpha = FMath::Max(0.0f, LockContractAlpha - Dt / SafeDur);
+	}
+}
+
+int32 UGASGrappleReticleWidget::NativePaint(
+	const FPaintArgs& Args,
+	const FGeometry& AllottedGeometry,
+	const FSlateRect& MyCullingRect,
+	FSlateWindowElementList& OutDrawElements,
+	int32 LayerId,
+	const FWidgetStyle& InWidgetStyle,
+	bool bParentEnabled) const
+{
+	const int32 BaseLayer = Super::NativePaint(Args, AllottedGeometry, MyCullingRect, OutDrawElements, LayerId, InWidgetStyle, bParentEnabled);
+
+	const UWorld* World = GetWorld();
+	APlayerController* PC = GetOwningPlayer();
+	if (!World || !PC)
+	{
+		return BaseLayer;
+	}
+
+	const UGrappleAnchorSubsystem* Subsystem = World->GetSubsystem<UGrappleAnchorSubsystem>();
+	if (!Subsystem)
+	{
+		return BaseLayer;
+	}
+
+	const TArray<FGrappleAnchorCandidate>& Candidates = Subsystem->GetVisibleCandidates();
+	if (Candidates.Num() == 0)
+	{
+		return BaseLayer;
+	}
+
+	const FPaintGeometry PaintGeom = AllottedGeometry.ToPaintGeometry();
+	const FVector2D LocalSize = AllottedGeometry.GetLocalSize();
+	const FSlateFontInfo PromptFont = FCoreStyle::GetDefaultFontStyle("Bold", 11);
+
+	for (const FGrappleAnchorCandidate& Cand : Candidates)
+	{
+		const AGrappleAnchorBase* Anchor = Cand.Anchor.Get();
+		if (!Anchor)
+		{
+			continue;
+		}
+
+		FVector2D ScreenPos;
+		if (!UWidgetLayoutLibrary::ProjectWorldLocationToWidgetPosition(PC, Anchor->GetAttachWorldLocation(), ScreenPos, true))
+		{
+			continue;
+		}
+
+		if (ScreenPos.X < -40.0f || ScreenPos.X > LocalSize.X + 40.0f || ScreenPos.Y < -40.0f || ScreenPos.Y > LocalSize.Y + 40.0f)
+		{
+			continue;
+		}
+
+		const FVector2f Center(static_cast<float>(ScreenPos.X), static_cast<float>(ScreenPos.Y));
+
+		switch (Cand.LockState)
+		{
+		case EGrappleAnchorLockState::Peripheral:
+		{
+			const FLinearColor OuterCol(PeripheralColor.R, PeripheralColor.G, PeripheralColor.B, PeripheralColor.A * 0.45f);
+			GrappleReticleDraw::DrawCircle(OutDrawElements, BaseLayer + 1, PaintGeom, Center, 13.0f, 20, OuterCol, 1.2f);
+			GrappleReticleDraw::DrawDiamond(OutDrawElements, BaseLayer + 1, PaintGeom, Center, 8.5f, PeripheralColor, 1.6f);
+			break;
+		}
+		case EGrappleAnchorLockState::Locked:
+		{
+			const float EaseOut = LockContractAlpha * LockContractAlpha;
+			const float RingRadius = FMath::Lerp(19.0f, 44.0f, EaseOut);
+			const float Breath = 1.0f + 0.06f * FMath::Sin(PulseTime * 11.0f);
+			const float HaloRadius = RingRadius * Breath + 4.5f;
+
+			const FLinearColor HaloCol(LockedColor.R, LockedColor.G, LockedColor.B, 0.30f);
+			GrappleReticleDraw::DrawCircle(OutDrawElements, BaseLayer + 1, PaintGeom, Center, HaloRadius, 28, HaloCol, 1.5f);
+			GrappleReticleDraw::DrawCircle(OutDrawElements, BaseLayer + 2, PaintGeom, Center, RingRadius, 28, LockedColor, 2.4f);
+
+			const float BracketExtent = FMath::Lerp(22.0f, 34.0f, EaseOut);
+			GrappleReticleDraw::DrawCornerBrackets(OutDrawElements, BaseLayer + 2, PaintGeom, Center, BracketExtent, 6.5f, LockedColor, 2.0f);
+
+			GrappleReticleDraw::DrawDiamond(OutDrawElements, BaseLayer + 3, PaintGeom, Center, 9.0f, LockedColor, 2.2f);
+			GrappleReticleDraw::DrawDiamond(OutDrawElements, BaseLayer + 3, PaintGeom, Center, 3.8f, FLinearColor::White, 2.0f);
+
+			if (!KeyPromptLabel.IsEmpty())
+			{
+				const FVector2f TextOffset(Center.X - 11.0f, Center.Y + BracketExtent + 6.0f);
+				const FPaintGeometry TextGeom = AllottedGeometry.ToPaintGeometry(
+					FVector2f(64.0f, 20.0f),
+					FSlateLayoutTransform(TextOffset));
+				FSlateDrawElement::MakeText(OutDrawElements, BaseLayer + 3, TextGeom, KeyPromptLabel, PromptFont, ESlateDrawEffect::None, LockedColor);
+			}
+			break;
+		}
+		case EGrappleAnchorLockState::Grappling:
+		{
+			const float TightRadius = 11.0f + 2.0f * FMath::Sin(PulseTime * 22.0f);
+			GrappleReticleDraw::DrawCircle(OutDrawElements, BaseLayer + 2, PaintGeom, Center, TightRadius, 24, GrapplingColor, 2.2f);
+			GrappleReticleDraw::DrawDiamond(OutDrawElements, BaseLayer + 3, PaintGeom, Center, 5.5f, LockedColor, 2.0f);
+			break;
+		}
+		default:
+			break;
+		}
+	}
+
+	return BaseLayer + 4;
 }
