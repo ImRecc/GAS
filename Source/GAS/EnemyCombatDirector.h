@@ -39,7 +39,7 @@ public:
 
 	/** 全场同屏远程攻击令牌总上限（控制同时向玩家发射弹幕的最大远程怪数量） */
 	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Token Pool", meta = (ClampMin = "1", UIMin = "1"))
-	int32 MaxRangedTokens = 2;
+	int32 MaxRangedTokens = 3;
 
 	/** 是否启用令牌持有防死锁超时自动回收（防止怪异常卡住霸占令牌导致全场怪发呆） */
 	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Timeout & Deadlock")
@@ -205,7 +205,7 @@ private:
 
 	// 运行时配置缓存（初始化时从 UEnemyCombatSettings 读取）
 	int32 MaxMeleeTokens = 2;
-	int32 MaxRangedTokens = 2;
+	int32 MaxRangedTokens = 3;
 	bool bEnableTokenTimeout = true;
 	float TokenTimeoutDuration = 6.0f;
 	EEnemyPreemptionStrategy PreemptionStrategy = EEnemyPreemptionStrategy::LongestHeld;

@@ -7,6 +7,7 @@
 #include "Components/CapsuleComponent.h"
 #include "DoomBaseCharacter.h"
 #include "DrawDebugHelpers.h"
+#include "EnemyAnimBase.h"
 #include "Engine/World.h"
 #include "FPSAnimFunctionLibrary.h"
 #include "GameFramework/Character.h"
@@ -90,6 +91,15 @@ void UGA_Bot_ArcSlam::ActivateAbility(
 	if (!Delta2D.IsNearlyZero(1.0f))
 	{
 		Avatar->SetActorRotation(FRotator(0.0f, Delta2D.Rotation().Yaw, 0.0f));
+	}
+
+	if (UEnemyRigDriverComponent* RigDriver = Avatar->FindComponentByClass<UEnemyRigDriverComponent>())
+	{
+		RigDriver->PlayDriverActionOrSequence(
+			FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.EliteDashSlam"), false),
+			1.0f,
+			NAME_None
+		);
 	}
 
 	if (bDrawDebug)

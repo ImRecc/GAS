@@ -46,7 +46,12 @@ enum class EGASFeedbackEvent : uint8
 	GrappleLock			UMETA(DisplayName = "Grapple Lock-On (2D 绿点锁定)"),
 	GrappleFire			UMETA(DisplayName = "Grapple Fire (2D 发射抽射)"),
 	GrappleReelLoop		UMETA(DisplayName = "Grapple Reel Loop (高速收绳循环)"),
-	GrappleRelease		UMETA(DisplayName = "Grapple Release / Vault Pop (高抛破风)")
+	GrappleRelease		UMETA(DisplayName = "Grapple Release / Vault Pop (高抛破风)"),
+	DroneStart			UMETA(DisplayName = "Drone Start / Spin-Up (3D 无人机启动)"),
+	DroneHoverLoop		UMETA(DisplayName = "Drone Hover Loop (3D 无人机悬停循环)"),
+	DroneFlyby			UMETA(DisplayName = "Drone Flyby / Dive Whoosh (3D 掠过/俯冲)"),
+	DroneFire			UMETA(DisplayName = "Drone Fire (3D 无人机点射)"),
+	DroneDeathExplode	UMETA(DisplayName = "Drone Death Explode (3D 无人机爆机)")
 };
 
 /**

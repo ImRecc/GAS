@@ -390,6 +390,45 @@ public:
 	);
 
 	/**
+	 * 统一追击分流：若 Pawn 挂载 UDroneFlightComponent 则走 3D 飞行追击，否则走地面 AI MoveToActor
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_MoveBotToTargetOrFlight", Keywords = "AI Chase MoveTo Drone Flight CFLF"))
+	static void CFLF_MoveBotToTargetOrFlight(
+		class AAIController* AIController,
+		AActor* TargetActor,
+		float AcceptanceRadius = 150.0f
+	);
+
+	/**
+	 * 查询 Bot 是否处于滞空下落或抛物线跃迁状态（飞行无人机 MOVE_Flying 不受影响）
+	 */
+	UFUNCTION(BlueprintPure, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_IsBotAirborneOrLaunching", Keywords = "AI Airborne Falling Ballistic Arc Lock CFLF"))
+	static bool CFLF_IsBotAirborneOrLaunching(const AActor* BotActor);
+
+	/**
+	 * 无令牌警戒期轻量侧移走位：保持朝向目标，在 NavMesh 上做小幅左右横移避免原地发呆
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_StepTokenGuardStrafe", Keywords = "AI Token Guard Strafe Idle Move CFLF", StrafeDistanceCm = "220.0", CooldownSeconds = "1.4"))
+	static bool CFLF_StepTokenGuardStrafe(
+		class AAIController* AIController,
+		AActor* TargetActor,
+		float StrafeDistanceCm = 220.0f,
+		float CooldownSeconds = 1.4f
+	);
+
+	/**
+	 * 高速弹丸水平提前量瞄准解算（忽略玩家起跳剧烈 Z 速度，避免子弹射向天空）
+	 */
+	UFUNCTION(BlueprintPure, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_ComputeLeadAimLocation", Keywords = "AI Lead Aim Prediction Projectile Speed CFLF", ProjectileSpeed = "3400.0", LeadFactor = "0.72", MaxLeadTimeSec = "0.45"))
+	static FVector CFLF_ComputeLeadAimLocation(
+		FVector MuzzleLoc,
+		const AActor* TargetActor,
+		float ProjectileSpeed = 3400.0f,
+		float LeadFactor = 0.72f,
+		float MaxLeadTimeSec = 0.45f
+	);
+
+	/**
 	 * 空中踩怪弹反击退：安全区分地面 Character (LaunchCharacter) 与浮空单位 (阻尼速度脉冲)，跳过已死亡目标
 	 */
 	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_ApplyKickBounceKnockback", Keywords = "Kick Bounce Knockback Stagger CFLF", HorizontalSpeed = "480.0", VerticalZ = "160.0"))
@@ -503,6 +542,37 @@ public:
 		float Intensity = 4500.0f,
 		float Radius = 380.0f,
 		float LifeTime = 0.08f
+	);
+
+	/**
+	 * 生成零 MID 瞬态动能光束/红外战术激光圆柱（使用 M_GAS_KineticBeam 与 CPD[0..3]，无阴影无碰撞，自动淡出销毁）
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|VFX", meta = (WorldContext = "WorldContextObject", DisplayName = "CFLF_SpawnTransientBeam", Keywords = "VFX Beam Laser Tracer Kinetic Cylinder CFLF", RadiusCm = "1.0", EmissiveBoost = "16.0", LifeTimeSec = "0.07", bFadeOut = "true"))
+	static void CFLF_SpawnTransientBeam(
+		const UObject* WorldContextObject,
+		FVector StartLocation,
+		FVector EndLocation,
+		float RadiusCm,
+		FLinearColor BeamColor,
+		float EmissiveBoost,
+		float LifeTimeSec,
+		bool bFadeOut
+	);
+
+	/**
+	 * 在武器枪口挂点播放池化 AutoRelease 火光 Niagara 并生成 50ms 无阴影瞬态点光源（严守 GTX 1660 Super 预算）
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|VFX", meta = (WorldContext = "WorldContextObject", DisplayName = "CFLF_SpawnMuzzleFlashAndLight", Keywords = "VFX Muzzle Flash PointLight Weapon Fire CFLF", MuzzleSocketName = "muzzlePoint", LightIntensity = "4500.0", LightRadius = "320.0", LightLifeTimeSec = "0.05", VFXScale = "0.55"))
+	static void CFLF_SpawnMuzzleFlashAndLight(
+		const UObject* WorldContextObject,
+		AActor* WeaponActor,
+		FName MuzzleSocketName,
+		class UNiagaraSystem* MuzzleVFX,
+		FLinearColor LightColor,
+		float LightIntensity,
+		float LightRadius,
+		float LightLifeTimeSec,
+		float VFXScale
 	);
 #pragma endregion
 };

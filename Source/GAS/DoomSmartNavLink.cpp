@@ -9,7 +9,9 @@
 #include "Components/BoxComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "DoomBaseCharacter.h"
+#include "EnemyMovesetData.h"
 #include "Engine/CollisionProfile.h"
+#include "UObject/UnrealType.h"
 #include "Engine/World.h"
 #include "FPSAnimFunctionLibrary.h"
 #include "GameFramework/Character.h"
@@ -112,6 +114,19 @@ void ADoomSmartNavLink::HandleSmartLinkReached(AActor* MovingActor, const FVecto
 	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotChar))
 	{
 		if (DoomChar->bIsDead)
+		{
+			ResumePathFollowing(MovingActor);
+			return;
+		}
+	}
+
+	// 禁空互斥：攻击中或受击硬直中严禁被 SmartNavLink 强行弹射起飞
+	if (const UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotChar))
+	{
+		static const FGameplayTag AttackingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Attacking"), false);
+		static const FGameplayTag StaggeredTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+		if ((AttackingTag.IsValid() && ASC->HasMatchingGameplayTag(AttackingTag))
+			|| (StaggeredTag.IsValid() && ASC->HasMatchingGameplayTag(StaggeredTag)))
 		{
 			ResumePathFollowing(MovingActor);
 			return;
@@ -331,16 +346,36 @@ void ADoomSmartNavLink::FinishBotTraversal(ACharacter* BotChar)
 
 	ResumePathFollowing(BotChar);
 
-	// 若着陆后寻路因滞空被中断且当前仍有锁定焦点，自动续接追击防止发呆
-	if (AAIController* AIC = Cast<AAIController>(BotChar->GetController()))
+	// 仅对近战追击型 (Chase) 在落地空闲时自动续接贴脸追击；Stationary / Skirmish / CoverSkirmish 交由 StateTree + EQS 走位
+	EEnemyMoveStyle MoveStyle = EEnemyMoveStyle::Chase;
+	if (const FProperty* MoveStyleProp = FindFProperty<FProperty>(BotChar->GetClass(), TEXT("MoveStyle")))
 	{
-		if (AIC->GetMoveStatus() == EPathFollowingStatus::Idle)
+		const void* ValuePtr = MoveStyleProp->ContainerPtrToValuePtr<void>(BotChar);
+		if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(MoveStyleProp))
 		{
-			if (AActor* Focus = AIC->GetFocusActor())
+			if (const FNumericProperty* UnderlyingProp = EnumProp->GetUnderlyingProperty())
 			{
-				if (IsValid(Focus))
+				MoveStyle = static_cast<EEnemyMoveStyle>(UnderlyingProp->GetUnsignedIntPropertyValue(ValuePtr));
+			}
+		}
+		else if (const FByteProperty* ByteProp = CastField<FByteProperty>(MoveStyleProp))
+		{
+			MoveStyle = static_cast<EEnemyMoveStyle>(ByteProp->GetPropertyValue(ValuePtr));
+		}
+	}
+
+	if (MoveStyle == EEnemyMoveStyle::Chase)
+	{
+		if (AAIController* AIC = Cast<AAIController>(BotChar->GetController()))
+		{
+			if (AIC->GetMoveStatus() == EPathFollowingStatus::Idle)
+			{
+				if (AActor* Focus = AIC->GetFocusActor())
 				{
-					AIC->MoveToActor(Focus, 120.0f, true, true, true, nullptr, true);
+					if (IsValid(Focus))
+					{
+						AIC->MoveToActor(Focus, 120.0f, true, true, true, nullptr, true);
+					}
 				}
 			}
 		}

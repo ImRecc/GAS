@@ -191,6 +191,15 @@ void ADoomBaseCharacter::Tick(float DeltaTime)
 		return;
 	}
 
+	if (const UWorld* World = GetWorld())
+	{
+		if (PostLandFootstepMuteSeconds > 0.0f && (World->GetTimeSeconds() - LastLandedWorldTime) < static_cast<double>(PostLandFootstepMuteSeconds))
+		{
+			AccumulatedFootstepDistanceCm = 0.0f;
+			return;
+		}
+	}
+
 	UGASAudioSubsystem* AudioSub = GetWorld() ? GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr;
 	bool bSuppressFootsteps = false;
 	if (AbilitySystemComponent)
@@ -377,6 +386,12 @@ void ADoomBaseCharacter::Landed(const FHitResult& Hit)
 	RestoreBallisticMovementParams();
 
 	Super::Landed(Hit);
+
+	if (const UWorld* World = GetWorld())
+	{
+		LastLandedWorldTime = World->GetTimeSeconds();
+	}
+	AccumulatedFootstepDistanceCm = 0.0f;
 
 	if (FallSpeed >= 260.0f)
 	{

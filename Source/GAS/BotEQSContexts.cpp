@@ -13,6 +13,7 @@
 #include "AbilitySystemComponent.h"
 #include "DoomBaseCharacter.h"
 #include "DoomAttributeSet.h"
+#include "DroneFlightComponent.h"
 #include "FPSAnimFunctionLibrary.h"
 #include "EnemyCombatDirector.h"
 
@@ -84,16 +85,24 @@ namespace BotEQSInternal
 					if (Result.IsValid() && Result->IsSuccessful() && Result->Items.Num() > 0)
 					{
 						const FVector BestLocation = Result->GetItemAsLocation(0);
-						AIC->MoveToLocation(
-							BestLocation,
-							AcceptanceRadius,
-							true,  // bStopOnOverlap
-							true,  // bUsePathfinding
-							false, // bProjectDestinationToNavigation
-							true,  // bCanStrafe
-							nullptr,
-							true   // bAllowPartialPath
-						);
+						if (UDroneFlightComponent* FlightComp = BotPawn->FindComponentByClass<UDroneFlightComponent>())
+						{
+							const FVector FlyGoal = BestLocation + FVector(0.0f, 0.0f, FlightComp->DesiredHoverHeightAboveFloor);
+							FlightComp->SetFlightGoalLocation(FlyGoal, AcceptanceRadius);
+						}
+						else
+						{
+							AIC->MoveToLocation(
+								BestLocation,
+								AcceptanceRadius,
+								true,  // bStopOnOverlap
+								true,  // bUsePathfinding
+								false, // bProjectDestinationToNavigation
+								true,  // bCanStrafe
+								nullptr,
+								true   // bAllowPartialPath
+							);
+						}
 
 						if (bDrawDebugPoint)
 						{
@@ -107,6 +116,11 @@ namespace BotEQSInternal
 					{
 						// 主查询无合法点（如空旷场地找不到掩体），自动回退执行副查询且不再二次嵌套回退
 						DispatchAsyncEQS(WeakAIC, WeakPawn, Fallback, nullptr, AcceptanceRadius, bDrawDebugPoint);
+					}
+					else if (UDroneFlightComponent* FlightComp = BotPawn->FindComponentByClass<UDroneFlightComponent>())
+					{
+						// 无人机主/副 EQS 均无结果时自动切环绕兜底，绝不空中罚站
+						FlightComp->BeginFallbackOrbit(AIC->GetFocusActor());
 					}
 				})
 		);

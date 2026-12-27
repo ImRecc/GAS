@@ -3,6 +3,8 @@
 #include "FPSAnimFunctionLibrary.h"
 #include "DoomAttributeSet.h"
 #include "DoomBaseCharacter.h"
+#include "CombatJuiceSubsystem.h"
+#include "EnemyAnimBase.h"
 #include "GASAudioSubsystem.h"
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraSystem.h"
@@ -67,6 +69,33 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 					const FGameplayTag WeakspotTag = FGameplayTag::RequestGameplayTag(FName("Event.Hit.Weakspot"), false);
 					const bool bIsWeakspot = WeakspotTag.IsValid() && HitEventTag.IsValid() && HitEventTag.MatchesTag(WeakspotTag);
 					AudioSub->NotifyCombatHit(InstigatorActor, TargetActor, bIsWeakspot, TargetActor->GetActorLocation(), FVector::UpVector);
+
+					if (InstigatorActor != TargetActor)
+					{
+						if (const APawn* VictimPawn = Cast<APawn>(TargetActor); !VictimPawn || !VictimPawn->IsPlayerControlled())
+						{
+							if (UCombatJuiceSubsystem* JuiceSub = TargetActor->GetWorld()->GetSubsystem<UCombatJuiceSubsystem>())
+							{
+								JuiceSub->TriggerHitFlash(TargetActor, bIsWeakspot ? 0.15f : 0.10f, 1.0f);
+								if (!bIsWeakspot)
+								{
+									const ADoomBaseCharacter* VictimDoom = Cast<ADoomBaseCharacter>(TargetActor);
+									if (!VictimDoom || !VictimDoom->bIsDead)
+									{
+										if (UEnemyRigDriverComponent* RigDriver = TargetActor->FindComponentByClass<UEnemyRigDriverComponent>())
+										{
+											RigDriver->PlayDirectionalLightHitReact(InstigatorActor);
+										}
+									}
+								}
+								const APawn* InstPawn = Cast<APawn>(InstigatorActor);
+								if (InstPawn && InstPawn->IsPlayerControlled() && (bIsWeakspot || DamageAmount >= 28.0f))
+								{
+									JuiceSub->TriggerHitstop(bIsWeakspot ? 0.048f : 0.032f, 0.06f);
+								}
+							}
+						}
+					}
 				}
 
 				// 发送受击打断事件（例如 Event.Hit.Weakspot 触发 GA_Enemy_HitReact 打断蓄力与赋予硬直）

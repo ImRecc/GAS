@@ -5,6 +5,15 @@
 #include "Engine/Engine.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/PointLightComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "Materials/MaterialInterface.h"
+#include "NiagaraComponent.h"
+#include "NiagaraFunctionLibrary.h"
+#include "NiagaraSystem.h"
+#include "CombatJuiceSubsystem.h"
+#include "Engine/CollisionProfile.h"
 #include "TimerManager.h"
 #include "Misc/App.h"
 
@@ -271,6 +280,201 @@ void UFPSAnimFunctionLibrary::CFLF_SpawnImpactFlash(
 
 	FTimerHandle Handle;
 	const float SafeLife = FMath::Max(0.02f, LifeTime);
+	World->GetTimerManager().SetTimer(Handle, [LightComp]()
+	{
+		if (IsValid(LightComp))
+		{
+			LightComp->DestroyComponent();
+		}
+	}, SafeLife, false);
+}
+
+// ----------------------------------------------------------------------------
+// 生成零 MID 瞬态动能光束/红外战术激光圆柱 (CFLF_SpawnTransientBeam)
+// ----------------------------------------------------------------------------
+void UFPSAnimFunctionLibrary::CFLF_SpawnTransientBeam(
+	const UObject* WorldContextObject,
+	FVector StartLocation,
+	FVector EndLocation,
+	float RadiusCm,
+	FLinearColor BeamColor,
+	float EmissiveBoost,
+	float LifeTimeSec,
+	bool bFadeOut)
+{
+	if (!WorldContextObject)
+	{
+		return;
+	}
+
+	const FVector Delta = EndLocation - StartLocation;
+	const float Length = Delta.Size();
+	if (Length < 2.0f)
+	{
+		return;
+	}
+
+	UWorld* World = WorldContextObject->GetWorld();
+	if (!World && GEngine)
+	{
+		for (const FWorldContext& Context : GEngine->GetWorldContexts())
+		{
+			if (Context.WorldType == EWorldType::Game || Context.WorldType == EWorldType::PIE)
+			{
+				World = Context.World();
+				if (World)
+				{
+					break;
+				}
+			}
+		}
+	}
+	if (!World)
+	{
+		return;
+	}
+
+	static TWeakObjectPtr<UStaticMesh> CachedCylinderMesh;
+	if (!CachedCylinderMesh.IsValid())
+	{
+		CachedCylinderMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
+	}
+	if (!CachedCylinderMesh.IsValid())
+	{
+		return;
+	}
+
+	UStaticMeshComponent* BeamComp = NewObject<UStaticMeshComponent>(World->GetWorldSettings());
+	if (!BeamComp)
+	{
+		return;
+	}
+
+	BeamComp->SetStaticMesh(CachedCylinderMesh.Get());
+	if (UMaterialInterface* BeamMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Core/VFX/M_GAS_KineticBeam.M_GAS_KineticBeam")))
+	{
+		BeamComp->SetMaterial(0, BeamMat);
+	}
+
+	BeamComp->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);
+	BeamComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	BeamComp->SetGenerateOverlapEvents(false);
+	BeamComp->SetCastShadow(false);
+	BeamComp->SetReceivesDecals(false);
+	BeamComp->bVisibleInReflectionCaptures = false;
+
+	const FVector MidPoint = (StartLocation + EndLocation) * 0.5f;
+	const FRotator BeamRot = FRotationMatrix::MakeFromZ(Delta / Length).Rotator();
+	const float ScaleXY = FMath::Max(0.004f, RadiusCm / 50.0f);
+	const float ScaleZ = Length / 100.0f;
+
+	BeamComp->RegisterComponentWithWorld(World);
+	BeamComp->SetWorldLocationAndRotation(MidPoint, BeamRot);
+	BeamComp->SetWorldScale3D(FVector(ScaleXY, ScaleXY, ScaleZ));
+
+	BeamComp->SetCustomPrimitiveDataFloat(0, BeamColor.R);
+	BeamComp->SetCustomPrimitiveDataFloat(1, BeamColor.G);
+	BeamComp->SetCustomPrimitiveDataFloat(2, BeamColor.B);
+	BeamComp->SetCustomPrimitiveDataFloat(3, EmissiveBoost);
+
+	const float SafeLife = FMath::Max(0.02f, LifeTimeSec);
+	if (UCombatJuiceSubsystem* JuiceSub = World->GetSubsystem<UCombatJuiceSubsystem>())
+	{
+		JuiceSub->RegisterTransientBeam(BeamComp, SafeLife, EmissiveBoost, bFadeOut);
+	}
+	else
+	{
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, [BeamComp]()
+		{
+			if (IsValid(BeamComp))
+			{
+				BeamComp->DestroyComponent();
+			}
+		}, SafeLife, false);
+	}
+}
+
+// ----------------------------------------------------------------------------
+// 在武器枪口播放池化火光 Niagara 并生成 50ms 无阴影瞬态点光 (CFLF_SpawnMuzzleFlashAndLight)
+// ----------------------------------------------------------------------------
+void UFPSAnimFunctionLibrary::CFLF_SpawnMuzzleFlashAndLight(
+	const UObject* WorldContextObject,
+	AActor* WeaponActor,
+	FName MuzzleSocketName,
+	UNiagaraSystem* MuzzleVFX,
+	FLinearColor LightColor,
+	float LightIntensity,
+	float LightRadius,
+	float LightLifeTimeSec,
+	float VFXScale)
+{
+	if (!WeaponActor)
+	{
+		return;
+	}
+
+	UWorld* World = WeaponActor->GetWorld();
+	if (!World && WorldContextObject)
+	{
+		World = WorldContextObject->GetWorld();
+	}
+	if (!World)
+	{
+		return;
+	}
+
+	USceneComponent* AttachComp = WeaponActor->FindComponentByClass<USkeletalMeshComponent>();
+	if (!AttachComp)
+	{
+		AttachComp = WeaponActor->GetRootComponent();
+	}
+
+	FName SocketToUse = NAME_None;
+	FVector MuzzleWorldLoc = WeaponActor->GetActorLocation() + WeaponActor->GetActorForwardVector() * 40.0f;
+	if (AttachComp && !MuzzleSocketName.IsNone() && AttachComp->DoesSocketExist(MuzzleSocketName))
+	{
+		SocketToUse = MuzzleSocketName;
+		MuzzleWorldLoc = AttachComp->GetSocketLocation(MuzzleSocketName);
+	}
+	else if (AttachComp)
+	{
+		MuzzleWorldLoc = AttachComp->GetComponentLocation() + AttachComp->GetForwardVector() * 40.0f;
+	}
+
+	if (MuzzleVFX && AttachComp)
+	{
+		if (UNiagaraComponent* VFXComp = UNiagaraFunctionLibrary::SpawnSystemAttached(
+			MuzzleVFX,
+			AttachComp,
+			SocketToUse,
+			FVector::ZeroVector,
+			FRotator::ZeroRotator,
+			EAttachLocation::SnapToTarget,
+			true,
+			true,
+			ENCPoolMethod::AutoRelease))
+		{
+			VFXComp->SetRelativeScale3D(FVector(FMath::Max(0.05f, VFXScale)));
+		}
+	}
+
+	UPointLightComponent* LightComp = NewObject<UPointLightComponent>(World->GetWorldSettings());
+	if (!LightComp)
+	{
+		return;
+	}
+
+	LightComp->RegisterComponentWithWorld(World);
+	LightComp->SetWorldLocation(MuzzleWorldLoc);
+	LightComp->SetLightColor(LightColor);
+	LightComp->SetIntensity(LightIntensity);
+	LightComp->SetAttenuationRadius(LightRadius);
+	LightComp->SetCastShadows(false);
+	LightComp->bUseInverseSquaredFalloff = false;
+
+	FTimerHandle Handle;
+	const float SafeLife = FMath::Clamp(LightLifeTimeSec, 0.02f, 0.25f);
 	World->GetTimerManager().SetTimer(Handle, [LightComp]()
 	{
 		if (IsValid(LightComp))

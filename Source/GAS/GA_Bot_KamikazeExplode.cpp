@@ -5,6 +5,7 @@
 #include "AIController.h"
 #include "Components/MeshComponent.h"
 #include "DoomBaseCharacter.h"
+#include "CombatJuiceSubsystem.h"
 #include "Engine/World.h"
 #include "FPSAnimFunctionLibrary.h"
 #include "GameFramework/Character.h"
@@ -136,6 +137,13 @@ void UGA_Bot_KamikazeExplode::RestoreWarningVisuals(AActor* Avatar)
 			MID->SetVectorParameterValue(KamikazeInternal::ParamTintSpaced, State.OrigTint);
 		}
 	}
+	if (Avatar)
+	{
+		if (UCombatJuiceSubsystem* JuiceSub = Avatar->GetWorld() ? Avatar->GetWorld()->GetSubsystem<UCombatJuiceSubsystem>() : nullptr)
+		{
+			JuiceSub->SetWarningPulseCPD(Avatar, 0.0f);
+		}
+	}
 	CachedMIDs.Reset();
 	ScaledVisualComp.Reset();
 }
@@ -150,6 +158,14 @@ void UGA_Bot_KamikazeExplode::TickWarningVisuals()
 	WarningElapsedSeconds += 0.03f;
 	const float FlashAlpha = 0.5f + 0.5f * FMath::Sin(WarningElapsedSeconds * 28.0f);
 	const float EmissiveVal = FMath::Lerp(1.5f, WarningPulseMaxStrength, FlashAlpha);
+
+	if (AActor* Avatar = GetAvatarActorFromActorInfo())
+	{
+		if (UCombatJuiceSubsystem* JuiceSub = Avatar->GetWorld() ? Avatar->GetWorld()->GetSubsystem<UCombatJuiceSubsystem>() : nullptr)
+		{
+			JuiceSub->SetWarningPulseCPD(Avatar, FlashAlpha);
+		}
+	}
 
 	for (const FCachedMIDState& State : CachedMIDs)
 	{
@@ -211,7 +227,14 @@ void UGA_Bot_KamikazeExplode::ActivateAbility(
 
 	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
 	{
-		AudioSub->PlayGameplaySFX(EGASFeedbackEvent::EnemyRoar, Avatar->GetActorLocation(), Avatar, 1.0f, 1.15f);
+		if (bIs3DDive)
+		{
+			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneStart, Avatar->GetActorLocation(), Avatar, 1.0f, 1.35f);
+		}
+		else
+		{
+			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::EnemyRoar, Avatar->GetActorLocation(), Avatar, 1.0f, 1.15f);
+		}
 	}
 
 	SetupWarningVisuals(Avatar);
@@ -275,6 +298,10 @@ void UGA_Bot_KamikazeExplode::OnWarningFinished()
 				MoveComp->Velocity = Dir3D * DiveSpeed;
 			}
 			Avatar->SetActorRotation(FRotator(0.0f, Dir3D.Rotation().Yaw, 0.0f));
+			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+			{
+				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneFlyby, AvatarLoc, Avatar, 1.15f, 1.10f);
+			}
 		}
 		else
 		{

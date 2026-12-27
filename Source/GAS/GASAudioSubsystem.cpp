@@ -9,6 +9,7 @@
 #include "Engine/World.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
 #include "Kismet/GameplayStatics.h"
 #include "NiagaraComponent.h"
@@ -25,6 +26,26 @@ namespace
 {
 	constexpr float MinActiveAudioVolume = 0.001f;
 	int32 GRuntimeFeedbackStubOverride = -1; // -1 = defer to UGASAudioSettings::bLogMissingFeedbackStubs
+	int32 GRuntimeAudioTraceEnabled = 0;
+
+	void TraceAudioEvent(const FString& Message, const FColor Color = FColor::Silver)
+	{
+		if (GRuntimeAudioTraceEnabled <= 0)
+		{
+			return;
+		}
+		UE_LOG(LogTemp, Display, TEXT("[GASAudioTrace] %s"), *Message);
+		if (GEngine)
+		{
+			GEngine->AddOnScreenDebugMessage(-1, 3.0f, Color, FString::Printf(TEXT("[Trace] %s"), *Message));
+		}
+	}
+
+	const TCHAR* EventToShortName(const EGASFeedbackEvent EventType)
+	{
+		const UEnum* EventEnum = StaticEnum<EGASFeedbackEvent>();
+		return EventEnum ? *EventEnum->GetNameStringByValue(static_cast<int64>(EventType)) : TEXT("UnknownEvent");
+	}
 
 	bool IsPlayerOwnedActor(const AActor* Actor)
 	{
@@ -313,6 +334,10 @@ void UGASAudioSubsystem::Deinitialize()
 
 	for (FGASManagedLoopInstance& LoopInst : ActiveManagedLoops)
 	{
+		if (AActor* Owner = LoopInst.OwnerActor.Get())
+		{
+			Owner->OnDestroyed.RemoveDynamic(this, &UGASAudioSubsystem::HandleLoopOwnerDestroyed);
+		}
 		DestroyAudioComponentImmediate(LoopInst.AudioComp);
 		LoopInst.AudioComp = nullptr;
 		if (IsValid(LoopInst.VFXComp))
@@ -576,6 +601,7 @@ void UGASAudioSubsystem::SetMusicMuffled(const bool bMuffled, FName Reason)
 		const float TransitionSec = Settings ? Settings->MuffleTransitionSeconds : 0.2f;
 		ApplyCurrentMixToActiveMusic(TransitionSec);
 	}
+	TraceAudioEvent(FString::Printf(TEXT("SetMusicMuffled(%d, %s) -> active=%d"), bMuffled ? 1 : 0, *Reason.ToString(), ActiveMuffleReasons.Num()), FColor::Cyan);
 }
 
 void UGASAudioSubsystem::ClearAllMusicMuffles()
@@ -780,15 +806,47 @@ void UGASAudioSubsystem::DestroyAudioComponentImmediate(UAudioComponent* Comp)
 FString UGASAudioSubsystem::GetAudioDebugString() const
 {
 	return FString::Printf(
-		TEXT("Track: %s | State: %s | Muffled: %s (%d) | Ducked: %s | Ambience: %s | FeedbackLib: %s"),
+		TEXT("Track: %s | State: %s | Muffled: %s (%d) | Ducked: %s | Ambience: %s | Loops: %d | FeedbackLib: %s"),
 		*CurrentTrackId.ToString(),
 		LexToString(CurrentMusicState),
 		IsMusicMuffled() ? TEXT("Yes") : TEXT("No"),
 		ActiveMuffleReasons.Num(),
 		bIsMusicDucked ? TEXT("Yes") : TEXT("No"),
 		(IsValid(AmbienceComp) && AmbienceComp->IsPlaying()) ? TEXT("Playing") : TEXT("Idle"),
+		ActiveManagedLoops.Num(),
 		GetFeedbackLibrary() ? TEXT("Loaded") : TEXT("Missing")
 	);
+}
+
+FString UGASAudioSubsystem::GetManagedLoopsDebugString() const
+{
+	if (ActiveManagedLoops.IsEmpty())
+	{
+		return TEXT("ActiveManagedLoops: 0");
+	}
+
+	const UEnum* EventEnum = StaticEnum<EGASFeedbackEvent>();
+	FString Result = FString::Printf(TEXT("ActiveManagedLoops: %d"), ActiveManagedLoops.Num());
+	for (int32 i = 0; i < ActiveManagedLoops.Num(); ++i)
+	{
+		const FGASManagedLoopInstance& Inst = ActiveManagedLoops[i];
+		const FString OwnerName = Inst.OwnerActor.IsValid() ? Inst.OwnerActor->GetName() : TEXT("<Destroyed>");
+		const FString EventName = EventEnum ? EventEnum->GetNameStringByValue(static_cast<int64>(Inst.EventType)) : TEXT("Unknown");
+		const bool bPlaying = IsValid(Inst.AudioComp) && Inst.AudioComp->IsPlaying();
+		const FString SoundName = (IsValid(Inst.AudioComp) && Inst.AudioComp->GetSound()) ? Inst.AudioComp->GetSound()->GetName() : TEXT("None");
+		Result += FString::Printf(
+			TEXT("\n  [%d] Owner=%s | Key=%s | Event=%s | Surf=%s | Sound=%s | Playing=%d | Spatial=%d"),
+			i,
+			*OwnerName,
+			*Inst.LoopKey.ToString(),
+			*EventName,
+			SurfaceToShortName(Inst.SurfaceType.GetValue()),
+			*SoundName,
+			bPlaying ? 1 : 0,
+			(IsValid(Inst.AudioComp) && Inst.AudioComp->bAllowSpatialization) ? 1 : 0
+		);
+	}
+	return Result;
 }
 
 // ----------------------------------------------------------------------------
@@ -902,6 +960,28 @@ bool UGASAudioSubsystem::PlaySurfaceFeedback(
 		return false;
 	}
 
+	// 单帧并发预算上限（防霰弹/三连发密集撞墙导致音频与粒子尖峰）
+	if (EventType == EGASFeedbackEvent::Impact || EventType == EGASFeedbackEvent::Footstep)
+	{
+		if (GFrameCounter != LastFeedbackBudgetFrame)
+		{
+			LastFeedbackBudgetFrame = GFrameCounter;
+			ImpactFeedbackCountThisFrame = 0;
+		}
+		const UGASAudioSettings* BudgetSettings = GetDefault<UGASAudioSettings>();
+		const int32 MaxPerFrame = BudgetSettings ? FMath::Max(1, BudgetSettings->MaxImpactFeedbackPerFrame) : 4;
+		if (ImpactFeedbackCountThisFrame >= MaxPerFrame)
+		{
+			TraceAudioEvent(
+				FString::Printf(TEXT("[DROPPED_BUDGET] %s [%s] frame=%llu limit=%d"),
+					EventToShortName(EventType), SurfaceToShortName(SurfaceType), static_cast<unsigned long long>(GFrameCounter), MaxPerFrame),
+				FColor::Orange
+			);
+			return false;
+		}
+		++ImpactFeedbackCountThisFrame;
+	}
+
 	if (Location.IsNearlyZero() && ContextActor)
 	{
 		Location = ContextActor->GetActorLocation();
@@ -937,6 +1017,10 @@ bool UGASAudioSubsystem::PlaySurfaceFeedback(
 		return false;
 	}
 
+	const FVector EffectiveLocation = (!AttachedTo && EventType == EGASFeedbackEvent::Impact)
+		? (Location + Normal * 5.0f)
+		: Location;
+
 	bool bTriggeredAny = false;
 	if (USoundBase* ChosenSound = SelectVariationNonRepeating(EventType, Row->SurfaceType.GetValue(), Entry))
 	{
@@ -960,7 +1044,7 @@ bool UGASAudioSubsystem::PlaySurfaceFeedback(
 				NAME_None,
 				FVector::ZeroVector,
 				EAttachLocation::KeepRelativeOffset,
-				false,
+				true,
 				Vol,
 				Pitch,
 				0.0f,
@@ -974,7 +1058,7 @@ bool UGASAudioSubsystem::PlaySurfaceFeedback(
 			UGameplayStatics::PlaySoundAtLocation(
 				World,
 				ChosenSound,
-				Location,
+				EffectiveLocation,
 				Vol,
 				Pitch,
 				0.0f,
@@ -982,6 +1066,17 @@ bool UGASAudioSubsystem::PlaySurfaceFeedback(
 				Entry.ConcurrencyOverride
 			);
 		}
+		TraceAudioEvent(
+			FString::Printf(TEXT("Play %s [%s] | %s | %s | Vol=%.2f Pitch=%.2f | Ctx=%s"),
+				EventToShortName(EventType),
+				SurfaceToShortName(Row->SurfaceType.GetValue()),
+				*ChosenSound->GetName(),
+				bPlayAs2D ? TEXT("2D") : (AttachedTo ? TEXT("3D-Attach") : TEXT("3D-Loc")),
+				Vol,
+				Pitch,
+				ContextActor ? *ContextActor->GetName() : TEXT("None")),
+			bPlayAs2D ? FColor::Green : FColor::Cyan
+		);
 		bTriggeredAny = true;
 	}
 
@@ -1002,7 +1097,7 @@ bool UGASAudioSubsystem::PlaySurfaceFeedback(
 		else
 		{
 			const FRotator VFXRot = FRotationMatrix::MakeFromZ(Normal).Rotator();
-			UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Entry.VFX, Location, VFXRot);
+			UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Entry.VFX, EffectiveLocation, VFXRot);
 		}
 		bTriggeredAny = true;
 	}
@@ -1183,6 +1278,7 @@ void UGASAudioSubsystem::TriggerMusicDuck(const float HoldSeconds, const float D
 	bIsMusicDucked = true;
 	CurrentDuckMultiplier = TargetMult;
 	ApplyCurrentMixToActiveMusic(AttackSec);
+	TraceAudioEvent(FString::Printf(TEXT("MusicDuck(Hold=%.2fs, Mult=%.2f)"), HoldSeconds, TargetMult), FColor::Yellow);
 
 	World->GetTimerManager().ClearTimer(MusicDuckReleaseTimerHandle);
 	World->GetTimerManager().SetTimer(
@@ -1383,7 +1479,18 @@ bool UGASAudioSubsystem::StartManagedLoop(
 	NewInstance.SurfaceType = TargetSurface;
 	NewInstance.AudioComp = SpawnedAudio;
 	NewInstance.VFXComp = SpawnedVFX;
+	NewInstance.BaseVolume = FMath::Clamp(Entry.VolumeMultiplier * VolumeScale, 0.0f, 4.0f);
+	OwnerActor->OnDestroyed.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleLoopOwnerDestroyed);
 	ActiveManagedLoops.Add(MoveTemp(NewInstance));
+	TraceAudioEvent(
+		FString::Printf(TEXT("LoopSTART Owner=%s Key=%s Event=%s Surf=%s Sound=%s"),
+			*OwnerActor->GetName(),
+			*LoopKey.ToString(),
+			EventToShortName(EventType),
+			SurfaceToShortName(TargetSurface),
+			(SpawnedAudio && SpawnedAudio->GetSound()) ? *SpawnedAudio->GetSound()->GetName() : TEXT("None")),
+		FColor::Emerald
+	);
 	return true;
 }
 
@@ -1411,6 +1518,10 @@ void UGASAudioSubsystem::StopManagedLoop(AActor* OwnerActor, FName LoopKey, cons
 
 		if (Inst.OwnerActor.Get() == OwnerActor && Inst.LoopKey == LoopKey)
 		{
+			TraceAudioEvent(
+				FString::Printf(TEXT("LoopSTOP Owner=%s Key=%s Fade=%.2fs"), *OwnerActor->GetName(), *LoopKey.ToString(), FadeOutSeconds),
+				FColor::Silver
+			);
 			RetireLoopInstance(Inst, FadeOutSeconds);
 			ActiveManagedLoops.RemoveAtSwap(i);
 		}
@@ -1464,6 +1575,7 @@ void UGASAudioSubsystem::StopAllManagedLoopsForActor(AActor* OwnerActor, const f
 		return;
 	}
 
+	int32 StoppedCount = 0;
 	for (int32 i = ActiveManagedLoops.Num() - 1; i >= 0; --i)
 	{
 		FGASManagedLoopInstance& Inst = ActiveManagedLoops[i];
@@ -1471,7 +1583,12 @@ void UGASAudioSubsystem::StopAllManagedLoopsForActor(AActor* OwnerActor, const f
 		{
 			RetireLoopInstance(Inst, Inst.OwnerActor.IsValid() ? FadeOutSeconds : 0.0f);
 			ActiveManagedLoops.RemoveAtSwap(i);
+			++StoppedCount;
 		}
+	}
+	if (StoppedCount > 0)
+	{
+		TraceAudioEvent(FString::Printf(TEXT("LoopSTOPALL Owner=%s Count=%d Fade=%.2fs"), *OwnerActor->GetName(), StoppedCount, FadeOutSeconds), FColor::Yellow);
 	}
 }
 
@@ -1501,6 +1618,57 @@ bool UGASAudioSubsystem::IsManagedLoopActive(AActor* OwnerActor, const FName Loo
 	}
 
 	return false;
+}
+
+bool UGASAudioSubsystem::SetManagedLoopPitchAndVolume(
+	AActor* OwnerActor,
+	FName LoopKey,
+	const float PitchMultiplier,
+	const float VolumeMultiplier,
+	const float VolumeFadeSeconds)
+{
+	if (!OwnerActor)
+	{
+		return false;
+	}
+
+	if (LoopKey.IsNone())
+	{
+		LoopKey = FName(TEXT("DefaultLoop"));
+	}
+
+	const float ClampedPitch = FMath::Clamp(PitchMultiplier, 0.2f, 3.0f);
+	for (FGASManagedLoopInstance& Inst : ActiveManagedLoops)
+	{
+		if (Inst.OwnerActor.Get() != OwnerActor || Inst.LoopKey != LoopKey)
+		{
+			continue;
+		}
+		if (!IsValid(Inst.AudioComp) || !Inst.AudioComp->IsPlaying())
+		{
+			return false;
+		}
+		Inst.AudioComp->SetPitchMultiplier(ClampedPitch);
+		const float TargetVol = FMath::Clamp(Inst.BaseVolume * VolumeMultiplier, 0.0f, 4.0f);
+		if (VolumeFadeSeconds > KINDA_SMALL_NUMBER)
+		{
+			Inst.AudioComp->AdjustVolume(VolumeFadeSeconds, FMath::Max(MinActiveAudioVolume, TargetVol));
+		}
+		else
+		{
+			Inst.AudioComp->SetVolumeMultiplier(TargetVol);
+		}
+		return true;
+	}
+	return false;
+}
+
+void UGASAudioSubsystem::HandleLoopOwnerDestroyed(AActor* DestroyedActor)
+{
+	if (DestroyedActor)
+	{
+		StopAllManagedLoopsForActor(DestroyedActor, 0.05f);
+	}
 }
 
 // ----------------------------------------------------------------------------
@@ -1751,6 +1919,24 @@ namespace
 		})
 	);
 
+	EGASFeedbackEvent FindFeedbackEventByName(const FString& Token)
+	{
+		const UEnum* EventEnum = StaticEnum<EGASFeedbackEvent>();
+		if (!EventEnum)
+		{
+			return EGASFeedbackEvent::None;
+		}
+		for (int32 i = 0; i < EventEnum->NumEnums() - 1; ++i)
+		{
+			const FString EnumShort = EventEnum->GetNameStringByIndex(i);
+			if (EnumShort.Equals(Token, ESearchCase::IgnoreCase))
+			{
+				return static_cast<EGASFeedbackEvent>(EventEnum->GetValueByIndex(i));
+			}
+		}
+		return EGASFeedbackEvent::None;
+	}
+
 	FAutoConsoleCommandWithWorldAndArgs CmdGASSFX(
 		TEXT("gas.sfx"),
 		TEXT("Trigger feedback event at player location: gas.sfx <EventName> [Default|Concrete|Metal|Water|EnemyArmor]"),
@@ -1768,21 +1954,7 @@ namespace
 				return;
 			}
 
-			const UEnum* EventEnum = StaticEnum<EGASFeedbackEvent>();
-			EGASFeedbackEvent MatchedEvent = EGASFeedbackEvent::None;
-			if (EventEnum)
-			{
-				for (int32 i = 0; i < EventEnum->NumEnums() - 1; ++i)
-				{
-					const FString EnumShort = EventEnum->GetNameStringByIndex(i);
-					if (EnumShort.Equals(Args[0], ESearchCase::IgnoreCase))
-					{
-						MatchedEvent = static_cast<EGASFeedbackEvent>(EventEnum->GetValueByIndex(i));
-						break;
-					}
-				}
-			}
-
+			const EGASFeedbackEvent MatchedEvent = FindFeedbackEventByName(Args[0]);
 			if (MatchedEvent == EGASFeedbackEvent::None)
 			{
 				PrintAudioConsoleFeedback(FString::Printf(TEXT("Unknown feedback event '%s'."), *Args[0]), FColor::Red);
@@ -1806,12 +1978,226 @@ namespace
 		})
 	);
 
+	FAutoConsoleCommandWithWorldAndArgs CmdGASSFX3D(
+		TEXT("gas.sfx.3d"),
+		TEXT("Trigger 3D spatialized feedback in front of camera: gas.sfx.3d <EventName> [DistCm=600] [Surface=Default] [Pitch=1.0]"),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
+		{
+			UGASAudioSubsystem* Sub = GetAudioSubsystemForConsole(World);
+			if (!Sub)
+			{
+				return;
+			}
+
+			if (Args.Num() == 0)
+			{
+				PrintAudioConsoleFeedback(TEXT("Usage: gas.sfx.3d <EventName> [DistCm=600] [Surface=Default] [Pitch=1.0]"), FColor::Yellow);
+				return;
+			}
+
+			const EGASFeedbackEvent MatchedEvent = FindFeedbackEventByName(Args[0]);
+			if (MatchedEvent == EGASFeedbackEvent::None)
+			{
+				PrintAudioConsoleFeedback(FString::Printf(TEXT("Unknown feedback event '%s'."), *Args[0]), FColor::Red);
+				return;
+			}
+
+			const float DistCm = (Args.Num() >= 2) ? FMath::Max(0.0f, FCString::Atof(*Args[1])) : 600.0f;
+			EPhysicalSurface Surface = EPhysicalSurface::SurfaceType_Default;
+			if (Args.Num() >= 3 && !ParseSurfaceToken(Args[2], Surface))
+			{
+				PrintAudioConsoleFeedback(FString::Printf(TEXT("Unknown surface '%s'. Use Default/Concrete/Metal/Water/EnemyArmor."), *Args[2]), FColor::Red);
+				return;
+			}
+			const float PitchScale = (Args.Num() >= 4) ? FMath::Clamp(FCString::Atof(*Args[3]), 0.2f, 3.0f) : 1.0f;
+
+			FVector SpawnLoc = FVector::ZeroVector;
+			if (APlayerController* PC = UGameplayStatics::GetPlayerController(World, 0))
+			{
+				FVector ViewLoc;
+				FRotator ViewRot;
+				PC->GetPlayerViewPoint(ViewLoc, ViewRot);
+				SpawnLoc = ViewLoc + ViewRot.Vector() * DistCm;
+			}
+			else if (APawn* PlayerPawn = UGameplayStatics::GetPlayerPawn(World, 0))
+			{
+				SpawnLoc = PlayerPawn->GetActorLocation() + PlayerPawn->GetActorForwardVector() * DistCm;
+			}
+
+			// ContextActor=nullptr 强制保留 3D 空间衰减（即使武器类事件也可测 3D 距离感）
+			const bool bPlayed = Sub->PlaySurfaceFeedback(MatchedEvent, Surface, SpawnLoc, FVector::UpVector, nullptr, 1.0f, PitchScale, nullptr);
+			PrintAudioConsoleFeedback(
+				FString::Printf(TEXT("gas.sfx.3d %s [%s] Dist=%.0fcm Pitch=%.2f -> %s"),
+					*Args[0], SurfaceToShortName(Surface), DistCm, PitchScale, bPlayed ? TEXT("Triggered") : TEXT("Stub/NotFound")),
+				bPlayed ? FColor::Green : FColor::Yellow
+			);
+		})
+	);
+
+	FAutoConsoleCommandWithWorldAndArgs CmdGASAudioList(
+		TEXT("gas.audio.list"),
+		TEXT("List rows in DA_Feedback_Master: gas.audio.list [filter]"),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
+		{
+			UGASAudioSubsystem* Sub = GetAudioSubsystemForConsole(World);
+			if (!Sub)
+			{
+				return;
+			}
+
+			UGASFeedbackLibraryData* Lib = Sub->GetFeedbackLibrary();
+			if (!Lib)
+			{
+				PrintAudioConsoleFeedback(TEXT("FeedbackLibrary is not loaded."), FColor::Red);
+				return;
+			}
+
+			const FString Filter = (Args.Num() >= 1) ? Args[0] : FString();
+			const UEnum* EventEnum = StaticEnum<EGASFeedbackEvent>();
+			int32 Shown = 0;
+			int32 StubCount = 0;
+			for (int32 i = 0; i < Lib->Rows.Num(); ++i)
+			{
+				const FGASSurfaceFeedbackRow& Row = Lib->Rows[i];
+				const FString EventName = EventEnum ? EventEnum->GetNameStringByValue(static_cast<int64>(Row.EventType)) : TEXT("Unknown");
+				if (!Filter.IsEmpty() && !Row.RowTitle.Contains(Filter) && !EventName.Contains(Filter))
+				{
+					continue;
+				}
+				const bool bHasAsset = Row.Entry.HasAnyAsset();
+				if (!bHasAsset)
+				{
+					++StubCount;
+				}
+				UE_LOG(LogTemp, Display,
+					TEXT("[GASAudioList] [%s] %s | Surf=%s | %s | Var=%d | Vol=%.2f | Pitch=[%.2f,%.2f] | Atten=%s | Conc=%s"),
+					bHasAsset ? TEXT("OK") : TEXT("STUB"),
+					*EventName,
+					SurfaceToShortName(Row.SurfaceType.GetValue()),
+					Row.Entry.bIs2D ? TEXT("2D") : TEXT("3D"),
+					Row.Entry.SoundVariations.Num(),
+					Row.Entry.VolumeMultiplier,
+					Row.Entry.PitchMin,
+					Row.Entry.PitchMax,
+					Row.Entry.AttenuationOverride ? *Row.Entry.AttenuationOverride->GetName() : TEXT("None"),
+					Row.Entry.ConcurrencyOverride ? *Row.Entry.ConcurrencyOverride->GetName() : TEXT("None")
+				);
+				++Shown;
+			}
+			PrintAudioConsoleFeedback(
+				FString::Printf(TEXT("DA_Feedback_Master: %d shown / %d total (stubs=%d). Full table written to Output Log."),
+					Shown, Lib->Rows.Num(), StubCount),
+				FColor::Cyan
+			);
+		})
+	);
+
+	FAutoConsoleCommandWithWorldAndArgs CmdGASAudioLoops(
+		TEXT("gas.audio.loops"),
+		TEXT("Dump all active managed audio loops to screen and Output Log"),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
+		{
+			if (UGASAudioSubsystem* Sub = GetAudioSubsystemForConsole(World))
+			{
+				PrintAudioConsoleFeedback(Sub->GetManagedLoopsDebugString(), FColor::Cyan);
+			}
+		})
+	);
+
+	FAutoConsoleCommandWithWorldAndArgs CmdGASAudioLoopCtrl(
+		TEXT("gas.audio.loop"),
+		TEXT("Control managed loop on PlayerPawn: gas.audio.loop <start|stop|stopall> [EventName] [LoopKey] [Surface]"),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
+		{
+			UGASAudioSubsystem* Sub = GetAudioSubsystemForConsole(World);
+			if (!Sub)
+			{
+				return;
+			}
+
+			APawn* PlayerPawn = UGameplayStatics::GetPlayerPawn(World, 0);
+			if (!PlayerPawn)
+			{
+				PrintAudioConsoleFeedback(TEXT("PlayerPawn not found."), FColor::Red);
+				return;
+			}
+
+			if (Args.Num() == 0)
+			{
+				PrintAudioConsoleFeedback(TEXT("Usage: gas.audio.loop <start|stop|stopall> [EventName] [LoopKey] [Surface]"), FColor::Yellow);
+				return;
+			}
+
+			const FString Action = Args[0].ToLower();
+			if (Action == TEXT("stopall"))
+			{
+				Sub->StopAllManagedLoopsForActor(PlayerPawn, 0.15f);
+				PrintAudioConsoleFeedback(Sub->GetManagedLoopsDebugString(), FColor::Green);
+				return;
+			}
+			if (Action == TEXT("stop"))
+			{
+				const FName LoopKey = (Args.Num() >= 2) ? FName(*Args[1]) : FName(TEXT("DebugLoop"));
+				Sub->StopManagedLoop(PlayerPawn, LoopKey, 0.15f);
+				PrintAudioConsoleFeedback(Sub->GetManagedLoopsDebugString(), FColor::Green);
+				return;
+			}
+			if (Action == TEXT("start"))
+			{
+				if (Args.Num() < 2)
+				{
+					PrintAudioConsoleFeedback(TEXT("Usage: gas.audio.loop start <EventName> [LoopKey] [Surface]"), FColor::Yellow);
+					return;
+				}
+				const EGASFeedbackEvent EventType = FindFeedbackEventByName(Args[1]);
+				if (EventType == EGASFeedbackEvent::None)
+				{
+					PrintAudioConsoleFeedback(FString::Printf(TEXT("Unknown feedback event '%s'."), *Args[1]), FColor::Red);
+					return;
+				}
+				const FName LoopKey = (Args.Num() >= 3) ? FName(*Args[2]) : FName(TEXT("DebugLoop"));
+				EPhysicalSurface Surface = EPhysicalSurface::SurfaceType_Default;
+				if (Args.Num() >= 4 && !ParseSurfaceToken(Args[3], Surface))
+				{
+					PrintAudioConsoleFeedback(FString::Printf(TEXT("Unknown surface '%s'."), *Args[3]), FColor::Red);
+					return;
+				}
+				const bool bOk = Sub->StartManagedLoop(PlayerPawn, EventType, LoopKey, false, Surface, 0.08f, 1.0f);
+				PrintAudioConsoleFeedback(
+					FString::Printf(TEXT("gas.audio.loop start %s key=%s -> %s"), *Args[1], *LoopKey.ToString(), bOk ? TEXT("OK") : TEXT("Failed/Stub")),
+					bOk ? FColor::Green : FColor::Yellow
+				);
+				return;
+			}
+			PrintAudioConsoleFeedback(TEXT("Unknown action. Use: start | stop | stopall"), FColor::Red);
+		})
+	);
+
+	FAutoConsoleCommandWithWorldAndArgs CmdGASAudioTrace(
+		TEXT("gas.audio.trace"),
+		TEXT("Toggle live audio routing/drop trace logs: gas.audio.trace <1|0>"),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
+		{
+			if (Args.Num() == 0)
+			{
+				PrintAudioConsoleFeedback(FString::Printf(TEXT("Usage: gas.audio.trace <1|0> (current=%d)"), GRuntimeAudioTraceEnabled), FColor::Yellow);
+				return;
+			}
+			const bool bEnable = Args[0].Equals(TEXT("1")) || Args[0].Equals(TEXT("true"), ESearchCase::IgnoreCase) || Args[0].Equals(TEXT("on"), ESearchCase::IgnoreCase);
+			GRuntimeAudioTraceEnabled = bEnable ? 1 : 0;
+			PrintAudioConsoleFeedback(FString::Printf(TEXT("GAS Audio Trace: %s"), bEnable ? TEXT("ON") : TEXT("OFF")), FColor::Green);
+		})
+	);
+
 	FAutoConsoleCommandWithWorldAndArgs CmdGASAudioHelp(
 		TEXT("gas.audio.help"),
 		TEXT("List all gas.* audio debug console commands"),
 		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
 		{
-			PrintAudioConsoleFeedback(TEXT("gas.music <explore|combat|elite|victory|stop> | gas.track <Id|Idx> | gas.muffle <1|0> | gas.ambience <0|vol> | gas.sfx <Event> [Surface] | gas.audio.stubs <1|0> | gas.audio.status"), FColor::Cyan);
+			PrintAudioConsoleFeedback(
+				TEXT("gas.music | gas.track | gas.muffle | gas.ambience | gas.sfx | gas.sfx.3d | gas.audio.list [filter] | gas.audio.loops | gas.audio.loop <start|stop|stopall> | gas.audio.trace <1|0> | gas.audio.stubs <1|0> | gas.audio.status | gas.audio.help"),
+				FColor::Cyan
+			);
 		})
 	);
 }

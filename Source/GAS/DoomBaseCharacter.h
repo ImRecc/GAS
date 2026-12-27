@@ -61,6 +61,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "GAS|Movement")
 	void RestoreBallisticMovementParams();
 
+	/** 查询当前是否正处于无摩擦抛物线跃迁中（供 AI 禁空开火锁校验） */
+	UFUNCTION(BlueprintPure, Category = "GAS|Movement")
+	bool IsInBallisticArc() const { return bIsInBallisticArc; }
+
 	/** 单格冲刺充能所需时长（秒），默认 1.4s（对齐 Doom Eternal 节奏） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Dash", meta = (ClampMin = "0.1", UIMin = "0.1"))
 	float DashRechargeInterval = 1.4f;
@@ -80,6 +84,10 @@ public:
 	/** 触发自动脚步声的最小水平速度阈值（厘米/秒） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep", meta = (ClampMin = "10.0", UIMin = "40.0", UIMax = "400.0"))
 	float MinFootstepSpeedCmPerSec = 110.0f;
+
+	/** 落地后短暂静音脚步声时长（秒），避免与 Land 重落地音叠响 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep", meta = (ClampMin = "0.0", ClampMax = "2.0"))
+	float PostLandFootstepMuteSeconds = 0.40f;
 
 	/** 冲刺充能完成一格时的蓝图回调事件（可用于播放音效或轻微 UI 脉冲） */
 	UFUNCTION(BlueprintImplementableEvent, Category = "GAS|Dash")
@@ -215,6 +223,7 @@ protected:
 
 	/** 自动脚步累计移动距离（厘米） */
 	float AccumulatedFootstepDistanceCm = 0.0f;
+	double LastLandedWorldTime = -10.0;
 
 	/** 钩爪程序化第一人称手臂/镜头弹簧状态 */
 	void EnsureProceduralFPCaches();

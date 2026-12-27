@@ -213,6 +213,10 @@ public:
 	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Feedback|Ducking", meta = (ClampMin = "0.1", ClampMax = "1.0"))
 	float MusicDuckVolumeMultiplier = 0.52f;
 
+	/** 单帧允许触发的 Impact/Footstep 反馈最大路数（防霰弹/三连发密集撞墙炸音与粒子尖峰） */
+	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Feedback|Budget", meta = (ClampMin = "1", ClampMax = "32"))
+	int32 MaxImpactFeedbackPerFrame = 4;
+
 	/** 配乐回避压低过渡时间（秒） */
 	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Feedback|Ducking", meta = (ClampMin = "0.01", ClampMax = "0.5"))
 	float MusicDuckAttackSeconds = 0.04f;
@@ -241,6 +245,8 @@ struct FGASManagedLoopInstance
 
 	UPROPERTY(Transient)
 	TObjectPtr<UNiagaraComponent> VFXComp = nullptr;
+
+	float BaseVolume = 1.0f;
 };
 
 /**
@@ -326,6 +332,10 @@ public:
 	UFUNCTION(BlueprintPure, Category = "GAS Audio|Debug")
 	FString GetAudioDebugString() const;
 
+	/** 获取当前所有托管循环实例的调试摘要 */
+	UFUNCTION(BlueprintPure, Category = "GAS Audio|Debug")
+	FString GetManagedLoopsDebugString() const;
+
 	/** 按事件与物理材质播放音效与 Niagara VFX（Location 为零时自动回退至 ContextActor 位置；空槽位打印 [FeedbackStub]） */
 	UFUNCTION(BlueprintCallable, Category = "GAS Audio|Feedback", meta = (AdvancedDisplay = "VolumeScale,PitchScale,AttachedTo"))
 	bool PlaySurfaceFeedback(
@@ -407,7 +417,18 @@ public:
 	UFUNCTION(BlueprintPure, Category = "GAS Audio|Feedback|Loop")
 	bool IsManagedLoopActive(AActor* OwnerActor, FName LoopKey = NAME_None) const;
 
+	/** 动态调节活跃托管循环的音高与相对音量（供无人机随速度变调等连续调制） */
+	UFUNCTION(BlueprintCallable, Category = "GAS Audio|Feedback|Loop")
+	bool SetManagedLoopPitchAndVolume(
+		AActor* OwnerActor,
+		FName LoopKey,
+		float PitchMultiplier = 1.0f,
+		float VolumeMultiplier = 1.0f,
+		float VolumeFadeSeconds = 0.06f);
+
 private:
+	UFUNCTION()
+	void HandleLoopOwnerDestroyed(AActor* DestroyedActor);
 	bool StartTrackInternal(const FGASMusicTrackEntry& Entry, EGASMusicState InitialState, float CrossfadeSeconds);
 	void ApplyMixToComponent(UAudioComponent* TargetComp, const FGASMusicStateMix& Mix, float TransitionSeconds, bool bApplyVolumeViaAdjust) const;
 	void ApplyCurrentMixToActiveMusic(float OverrideTransitionSeconds);
@@ -442,4 +463,7 @@ private:
 	bool bCurrentTrackHasLeadStem = false;
 	TSet<FName> ActiveMuffleReasons;
 	double LastHitFeedbackWorldTime = -1.0;
+
+	uint64 LastFeedbackBudgetFrame = 0;
+	int32 ImpactFeedbackCountThisFrame = 0;
 };

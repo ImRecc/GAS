@@ -15,6 +15,11 @@
 #include "AbilitySystemBlueprintLibrary.h"
 #include "DoomAttributeSet.h"
 #include "DoomBaseCharacter.h"
+#include "DroneFlightComponent.h"
+#include "EnemyCombatDirector.h"
+#include "AIController.h"
+#include "Navigation/PathFollowingComponent.h"
+#include "NavigationSystem.h"
 #include "EngineUtils.h"
 
 // ----------------------------------------------------------------------------
@@ -293,6 +298,18 @@ bool UFPSAnimFunctionLibrary::CFLF_PickBestEnemyMove(
 	if (!MovesetData || MovesetData->Moves.Num() == 0)
 	{
 		return false;
+	}
+
+	// 禁空开火锁：地面 Bot 处于 Falling 或抛物线跃迁中时禁止抽招（飞行无人机 MOVE_Flying 不受影响）
+	if (EnemyASC)
+	{
+		if (const AActor* Avatar = EnemyASC->GetAvatarActor())
+		{
+			if (CFLF_IsBotAirborneOrLaunching(Avatar))
+			{
+				return false;
+			}
+		}
 	}
 
 	struct FMoveCandidate
@@ -696,4 +713,181 @@ bool UFPSAnimFunctionLibrary::CFLF_LaunchCharacterArcToLocation(
 	}
 
 	return bWithinLimit;
+}
+
+void UFPSAnimFunctionLibrary::CFLF_MoveBotToTargetOrFlight(
+	AAIController* AIController,
+	AActor* TargetActor,
+	float AcceptanceRadius)
+{
+	if (!AIController || !IsValid(TargetActor))
+	{
+		return;
+	}
+
+	if (APawn* Pawn = AIController->GetPawn())
+	{
+		if (UDroneFlightComponent* FlightComp = Pawn->FindComponentByClass<UDroneFlightComponent>())
+		{
+			FlightComp->SetChaseTarget(TargetActor, AcceptanceRadius);
+			return;
+		}
+	}
+
+	AIController->MoveToActor(TargetActor, AcceptanceRadius, true, true, true, nullptr, true);
+}
+
+bool UFPSAnimFunctionLibrary::CFLF_IsBotAirborneOrLaunching(const AActor* BotActor)
+{
+	if (!BotActor)
+	{
+		return false;
+	}
+
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotActor))
+	{
+		if (DoomChar->IsInBallisticArc())
+		{
+			return true;
+		}
+	}
+
+	if (const ACharacter* Char = Cast<ACharacter>(BotActor))
+	{
+		if (const UCharacterMovementComponent* CMC = Char->GetCharacterMovement())
+		{
+			if (CMC->IsFalling())
+			{
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+bool UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(
+	AAIController* AIController,
+	AActor* TargetActor,
+	float StrafeDistanceCm,
+	float CooldownSeconds)
+{
+	if (!AIController || !IsValid(TargetActor))
+	{
+		return false;
+	}
+
+	APawn* BotPawn = AIController->GetPawn();
+	if (!BotPawn || BotPawn->FindComponentByClass<UDroneFlightComponent>() != nullptr)
+	{
+		return false;
+	}
+
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotPawn))
+	{
+		if (DoomChar->bIsDead)
+		{
+			return false;
+		}
+	}
+
+	if (CFLF_IsBotAirborneOrLaunching(BotPawn))
+	{
+		return false;
+	}
+
+	if (const UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotPawn))
+	{
+		static const FGameplayTag AttackingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Attacking"), false);
+		static const FGameplayTag StaggeredTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+		if ((AttackingTag.IsValid() && ASC->HasMatchingGameplayTag(AttackingTag))
+			|| (StaggeredTag.IsValid() && ASC->HasMatchingGameplayTag(StaggeredTag)))
+		{
+			return false;
+		}
+	}
+
+	if (AIController->GetMoveStatus() != EPathFollowingStatus::Idle)
+	{
+		return false;
+	}
+
+	UWorld* World = BotPawn->GetWorld();
+	if (!World)
+	{
+		return false;
+	}
+
+	if (UEnemyCombatDirector* Director = World->GetSubsystem<UEnemyCombatDirector>())
+	{
+		if (!Director->TryConsumeEQSCooldown(BotPawn, FMath::Max(0.4f, CooldownSeconds)))
+		{
+			return false;
+		}
+	}
+
+	const FVector BotLoc = BotPawn->GetActorLocation();
+	const FVector TargetLoc = TargetActor->GetActorLocation();
+	const FVector ToTarget2D = (TargetLoc - BotLoc).GetSafeNormal2D();
+	if (ToTarget2D.IsNearlyZero())
+	{
+		return false;
+	}
+
+	const FVector RightDir(-ToTarget2D.Y, ToTarget2D.X, 0.0f);
+	const float SideSign = FMath::RandBool() ? 1.0f : -1.0f;
+	const float Dist2D = FVector::Dist2D(BotLoc, TargetLoc);
+	float ForwardBias = 0.0f;
+	if (Dist2D < 480.0f)
+	{
+		ForwardBias = -0.35f;
+	}
+	else if (Dist2D > 1250.0f)
+	{
+		ForwardBias = 0.35f;
+	}
+
+	const FVector DesiredOffset = (RightDir * SideSign + ToTarget2D * ForwardBias).GetSafeNormal2D() * FMath::Clamp(StrafeDistanceCm, 100.0f, 450.0f);
+	const FVector CandidateLoc = BotLoc + DesiredOffset;
+
+	FVector FinalLoc = CandidateLoc;
+	if (UNavigationSystemV1* NavSys = UNavigationSystemV1::GetCurrent(World))
+	{
+		FNavLocation Projected;
+		if (!NavSys->ProjectPointToNavigation(CandidateLoc, Projected, FVector(120.0f, 120.0f, 160.0f)))
+		{
+			const FVector AltLoc = BotLoc - (RightDir * SideSign) * FMath::Clamp(StrafeDistanceCm, 100.0f, 450.0f);
+			if (!NavSys->ProjectPointToNavigation(AltLoc, Projected, FVector(120.0f, 120.0f, 160.0f)))
+			{
+				return false;
+			}
+		}
+		FinalLoc = Projected.Location;
+	}
+
+	AIController->SetFocus(TargetActor);
+	AIController->MoveToLocation(FinalLoc, 45.0f, true, true, false, true);
+	return true;
+}
+
+FVector UFPSAnimFunctionLibrary::CFLF_ComputeLeadAimLocation(
+	FVector MuzzleLoc,
+	const AActor* TargetActor,
+	float ProjectileSpeed,
+	float LeadFactor,
+	float MaxLeadTimeSec)
+{
+	if (!IsValid(TargetActor))
+	{
+		return MuzzleLoc;
+	}
+
+	const FVector TargetCenter = TargetActor->GetActorLocation() + FVector(0.0f, 0.0f, 35.0f);
+	const float Dist = FVector::Dist(MuzzleLoc, TargetCenter);
+	const float SafeSpeed = FMath::Max(300.0f, ProjectileSpeed);
+	const float FlightTime = FMath::Clamp((Dist / SafeSpeed) * FMath::Clamp(LeadFactor, 0.0f, 1.0f), 0.0f, FMath::Max(0.0f, MaxLeadTimeSec));
+
+	const FVector Vel = TargetActor->GetVelocity();
+	const FVector Vel2D(Vel.X, Vel.Y, 0.0f);
+	return TargetCenter + Vel2D * FlightTime;
 }
