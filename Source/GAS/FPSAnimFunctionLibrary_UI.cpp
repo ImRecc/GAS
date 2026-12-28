@@ -13,7 +13,20 @@
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraSystem.h"
 #include "CombatJuiceSubsystem.h"
+#include "DoomAttributeSet.h"
+#include "DoomBaseCharacter.h"
+#include "EnemyAnimBase.h"
+#include "GASAudioSubsystem.h"
+#include "AbilitySystemComponent.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Engine/CollisionProfile.h"
+#include "Engine/World.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/GameModeBase.h"
+#include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerStart.h"
+#include "GameFramework/WorldSettings.h"
+#include "Kismet/GameplayStatics.h"
 #include "TimerManager.h"
 #include "Misc/App.h"
 
@@ -257,36 +270,47 @@ void UFPSAnimFunctionLibrary::CFLF_SpawnImpactFlash(
 			}
 		}
 	}
-	if (!World)
+	if (!World || World->bIsTearingDown || !World->GetWorldSettings())
 	{
 		return;
 	}
 
 	const FVector SpawnLoc = HitLocation + (HitNormal.GetSafeNormal() * 12.0f);
 
-	UPointLightComponent* LightComp = NewObject<UPointLightComponent>(World->GetWorldSettings());
+	AWorldSettings* WorldSettings = World->GetWorldSettings();
+	UPointLightComponent* LightComp = NewObject<UPointLightComponent>(WorldSettings);
 	if (!LightComp)
 	{
 		return;
 	}
 
+	WorldSettings->AddInstanceComponent(LightComp);
 	LightComp->RegisterComponentWithWorld(World);
 	LightComp->SetWorldLocation(SpawnLoc);
 	LightComp->SetLightColor(LightColor);
 	LightComp->SetIntensity(Intensity);
 	LightComp->SetAttenuationRadius(Radius);
 	LightComp->SetCastShadows(false);
+	LightComp->SetVolumetricScatteringIntensity(0.0f);
 	LightComp->bUseInverseSquaredFalloff = false;
 
-	FTimerHandle Handle;
 	const float SafeLife = FMath::Max(0.02f, LifeTime);
-	World->GetTimerManager().SetTimer(Handle, [LightComp]()
+	if (UCombatJuiceSubsystem* JuiceSub = World->GetSubsystem<UCombatJuiceSubsystem>())
 	{
-		if (IsValid(LightComp))
+		JuiceSub->RegisterTransientLight(LightComp, SafeLife);
+	}
+	else
+	{
+		FTimerHandle Handle;
+		TWeakObjectPtr<UPointLightComponent> WeakLight(LightComp);
+		World->GetTimerManager().SetTimer(Handle, [WeakLight]()
 		{
-			LightComp->DestroyComponent();
-		}
-	}, SafeLife, false);
+			if (UPointLightComponent* L = WeakLight.Get(); IsValid(L))
+			{
+				L->DestroyComponent();
+			}
+		}, SafeLife, false);
+	}
 }
 
 // ----------------------------------------------------------------------------
@@ -329,7 +353,7 @@ void UFPSAnimFunctionLibrary::CFLF_SpawnTransientBeam(
 			}
 		}
 	}
-	if (!World)
+	if (!World || World->bIsTearingDown || !World->GetWorldSettings())
 	{
 		return;
 	}
@@ -344,7 +368,8 @@ void UFPSAnimFunctionLibrary::CFLF_SpawnTransientBeam(
 		return;
 	}
 
-	UStaticMeshComponent* BeamComp = NewObject<UStaticMeshComponent>(World->GetWorldSettings());
+	AWorldSettings* WorldSettings = World->GetWorldSettings();
+	UStaticMeshComponent* BeamComp = NewObject<UStaticMeshComponent>(WorldSettings);
 	if (!BeamComp)
 	{
 		return;
@@ -368,6 +393,7 @@ void UFPSAnimFunctionLibrary::CFLF_SpawnTransientBeam(
 	const float ScaleXY = FMath::Max(0.004f, RadiusCm / 50.0f);
 	const float ScaleZ = Length / 100.0f;
 
+	WorldSettings->AddInstanceComponent(BeamComp);
 	BeamComp->RegisterComponentWithWorld(World);
 	BeamComp->SetWorldLocationAndRotation(MidPoint, BeamRot);
 	BeamComp->SetWorldScale3D(FVector(ScaleXY, ScaleXY, ScaleZ));
@@ -385,11 +411,12 @@ void UFPSAnimFunctionLibrary::CFLF_SpawnTransientBeam(
 	else
 	{
 		FTimerHandle Handle;
-		World->GetTimerManager().SetTimer(Handle, [BeamComp]()
+		TWeakObjectPtr<UStaticMeshComponent> WeakBeam(BeamComp);
+		World->GetTimerManager().SetTimer(Handle, [WeakBeam]()
 		{
-			if (IsValid(BeamComp))
+			if (UStaticMeshComponent* B = WeakBeam.Get(); IsValid(B))
 			{
-				BeamComp->DestroyComponent();
+				B->DestroyComponent();
 			}
 		}, SafeLife, false);
 	}
@@ -419,7 +446,7 @@ void UFPSAnimFunctionLibrary::CFLF_SpawnMuzzleFlashAndLight(
 	{
 		World = WorldContextObject->GetWorld();
 	}
-	if (!World)
+	if (!World || World->bIsTearingDown || !World->GetWorldSettings())
 	{
 		return;
 	}
@@ -436,6 +463,14 @@ void UFPSAnimFunctionLibrary::CFLF_SpawnMuzzleFlashAndLight(
 	{
 		SocketToUse = MuzzleSocketName;
 		MuzzleWorldLoc = AttachComp->GetSocketLocation(MuzzleSocketName);
+	}
+	else if (UEnemyRigDriverComponent* Rig = WeaponActor->FindComponentByClass<UEnemyRigDriverComponent>())
+	{
+		FTransform MuzzleTf;
+		if (Rig->GetStandardSocketTransform(MuzzleSocketName.IsNone() ? FName("Socket_Muzzle") : MuzzleSocketName, MuzzleTf))
+		{
+			MuzzleWorldLoc = MuzzleTf.GetLocation();
+		}
 	}
 	else if (AttachComp)
 	{
@@ -459,27 +494,146 @@ void UFPSAnimFunctionLibrary::CFLF_SpawnMuzzleFlashAndLight(
 		}
 	}
 
-	UPointLightComponent* LightComp = NewObject<UPointLightComponent>(World->GetWorldSettings());
+	AWorldSettings* WorldSettings = World->GetWorldSettings();
+	UPointLightComponent* LightComp = NewObject<UPointLightComponent>(WorldSettings);
 	if (!LightComp)
 	{
 		return;
 	}
 
+	WorldSettings->AddInstanceComponent(LightComp);
 	LightComp->RegisterComponentWithWorld(World);
 	LightComp->SetWorldLocation(MuzzleWorldLoc);
 	LightComp->SetLightColor(LightColor);
 	LightComp->SetIntensity(LightIntensity);
 	LightComp->SetAttenuationRadius(LightRadius);
 	LightComp->SetCastShadows(false);
+	LightComp->SetVolumetricScatteringIntensity(0.0f);
 	LightComp->bUseInverseSquaredFalloff = false;
 
-	FTimerHandle Handle;
 	const float SafeLife = FMath::Clamp(LightLifeTimeSec, 0.02f, 0.25f);
-	World->GetTimerManager().SetTimer(Handle, [LightComp]()
+	if (UCombatJuiceSubsystem* JuiceSub = World->GetSubsystem<UCombatJuiceSubsystem>())
 	{
-		if (IsValid(LightComp))
+		JuiceSub->RegisterTransientLight(LightComp, SafeLife);
+	}
+	else
+	{
+		FTimerHandle Handle;
+		TWeakObjectPtr<UPointLightComponent> WeakLight(LightComp);
+		World->GetTimerManager().SetTimer(Handle, [WeakLight]()
 		{
-			LightComp->DestroyComponent();
+			if (UPointLightComponent* L = WeakLight.Get(); IsValid(L))
+			{
+				L->DestroyComponent();
+			}
+		}, SafeLife, false);
+	}
+}
+
+// ----------------------------------------------------------------------------
+// 重载关卡前的安全清理 (CFLF_PrepareSafeLevelRestart)
+// ----------------------------------------------------------------------------
+void UFPSAnimFunctionLibrary::CFLF_PrepareSafeLevelRestart(const UObject* WorldContextObject)
+{
+	if (!WorldContextObject)
+	{
+		return;
+	}
+	UWorld* World = WorldContextObject->GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	if (UCombatJuiceSubsystem* JuiceSub = World->GetSubsystem<UCombatJuiceSubsystem>())
+	{
+		JuiceSub->ResetAllTransientEffects();
+	}
+	else if (!World->bIsTearingDown && World->GetWorldSettings())
+	{
+		UGameplayStatics::SetGlobalTimeDilation(World, 1.0f);
+	}
+
+	if (APlayerController* PC = World->GetFirstPlayerController())
+	{
+		if (PC->PlayerCameraManager)
+		{
+			PC->PlayerCameraManager->StopAllCameraShakes(true);
 		}
-	}, SafeLife, false);
+	}
+
+	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	{
+		AudioSub->StopAllManagedLoopsForActor(nullptr, 0.0f);
+	}
+}
+
+// ----------------------------------------------------------------------------
+// 零卸载原地复活玩家 (CFLF_SoftRespawnPlayer)
+// ----------------------------------------------------------------------------
+bool UFPSAnimFunctionLibrary::CFLF_SoftRespawnPlayer(AActor* PlayerActor)
+{
+	ADoomBaseCharacter* PlayerChar = Cast<ADoomBaseCharacter>(PlayerActor);
+	if (!PlayerChar)
+	{
+		return false;
+	}
+	UWorld* World = PlayerChar->GetWorld();
+	if (!World)
+	{
+		return false;
+	}
+
+	CFLF_PrepareSafeLevelRestart(PlayerChar);
+
+	PlayerChar->bIsDead = false;
+
+	if (UAbilitySystemComponent* ASC = PlayerChar->GetAbilitySystemComponent())
+	{
+		const FGameplayTag DeathTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"), false);
+		if (DeathTag.IsValid())
+		{
+			ASC->RemoveLooseGameplayTag(DeathTag);
+		}
+
+		const float MaxHP = FMath::Max(1.0f, ASC->GetNumericAttribute(UDoomAttributeSet::GetMaxHealthAttribute()));
+		ASC->SetNumericAttributeBase(UDoomAttributeSet::GetHealthAttribute(), MaxHP);
+
+		const float MaxDash = FMath::Max(1.0f, ASC->GetNumericAttribute(UDoomAttributeSet::GetMaxDashCountAttribute()));
+		ASC->SetNumericAttributeBase(UDoomAttributeSet::GetDashCountAttribute(), MaxDash);
+	}
+
+	AActor* StartSpot = nullptr;
+	if (AGameModeBase* GM = World->GetAuthGameMode())
+	{
+		StartSpot = GM->FindPlayerStart(PlayerChar->GetController());
+	}
+	if (!StartSpot)
+	{
+		StartSpot = UGameplayStatics::GetActorOfClass(World, APlayerStart::StaticClass());
+	}
+
+	if (StartSpot)
+	{
+		PlayerChar->SetActorLocationAndRotation(
+			StartSpot->GetActorLocation(),
+			FRotator(0.0f, StartSpot->GetActorRotation().Yaw, 0.0f),
+			false,
+			nullptr,
+			ETeleportType::TeleportPhysics
+		);
+		if (AController* Ctrl = PlayerChar->GetController())
+		{
+			Ctrl->SetControlRotation(FRotator(0.0f, StartSpot->GetActorRotation().Yaw, 0.0f));
+		}
+	}
+
+	if (UCharacterMovementComponent* CMC = PlayerChar->GetCharacterMovement())
+	{
+		CMC->StopMovementImmediately();
+		CMC->SetMovementMode(MOVE_Walking);
+	}
+
+	PlayerChar->BroadcastCurrentHUDAttributes();
+	return true;
 }

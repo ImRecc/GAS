@@ -79,6 +79,7 @@ namespace
 		case EGASFeedbackEvent::WeaponFire_Med:
 		case EGASFeedbackEvent::WeaponFire_Heavy:
 		case EGASFeedbackEvent::WeaponFire_Shotgun:
+		case EGASFeedbackEvent::WeaponFire_ShotgunAlt:
 		case EGASFeedbackEvent::WeaponFire_Rocket:
 		case EGASFeedbackEvent::WeaponCharge:
 		case EGASFeedbackEvent::WeaponReload:
@@ -318,7 +319,10 @@ void UGASAudioSubsystem::Deinitialize()
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(MusicDuckReleaseTimerHandle);
+		World->GetTimerManager().ClearTimer(ThreatDuckReleaseTimerHandle);
 	}
+	bIsThreatDuckActive = false;
+	ActiveThreatPlayerSFXScale = 1.0f;
 
 	DestroyAudioComponentImmediate(ActiveMusicComp);
 	ActiveMusicComp = nullptr;
@@ -1024,7 +1028,13 @@ bool UGASAudioSubsystem::PlaySurfaceFeedback(
 	bool bTriggeredAny = false;
 	if (USoundBase* ChosenSound = SelectVariationNonRepeating(EventType, Row->SurfaceType.GetValue(), Entry))
 	{
-		const float Vol = FMath::Clamp(Entry.VolumeMultiplier * VolumeScale, 0.0f, 4.0f);
+		float ThreatAtten = 1.0f;
+		if (bIsThreatDuckActive
+			&& (IsPlayerWeaponAudioEvent(EventType) || EventType == EGASFeedbackEvent::Impact || EventType == EGASFeedbackEvent::Footstep))
+		{
+			ThreatAtten = ActiveThreatPlayerSFXScale;
+		}
+		const float Vol = FMath::Clamp(Entry.VolumeMultiplier * VolumeScale * ThreatAtten, 0.0f, 4.0f);
 		const float MinP = FMath::Min(Entry.PitchMin, Entry.PitchMax);
 		const float MaxP = FMath::Max(Entry.PitchMin, Entry.PitchMax);
 		const float Pitch = FMath::Clamp(FMath::FRandRange(MinP, MaxP) * FMath::Max(0.1f, PitchScale), 0.2f, 3.0f);
@@ -1305,6 +1315,40 @@ void UGASAudioSubsystem::HandleMusicDuckRelease()
 	ApplyCurrentMixToActiveMusic(ReleaseSec);
 }
 
+void UGASAudioSubsystem::TriggerThreatPriorityDuck(const float HoldSeconds, const float MusicDuckMult, const float PlayerSFXVolumeScale)
+{
+	UWorld* World = GetWorld();
+	if (!World || !World->IsGameWorld())
+	{
+		return;
+	}
+
+	TriggerMusicDuck(HoldSeconds, MusicDuckMult);
+	bIsThreatDuckActive = true;
+	ActiveThreatPlayerSFXScale = FMath::Clamp(PlayerSFXVolumeScale, 0.15f, 1.0f);
+
+	TraceAudioEvent(
+		FString::Printf(TEXT("ThreatPriorityDuck(Hold=%.2fs, Music=%.2f, PlayerSFX=%.2f)"),
+			HoldSeconds, MusicDuckMult, ActiveThreatPlayerSFXScale),
+		FColor::Red
+	);
+
+	World->GetTimerManager().ClearTimer(ThreatDuckReleaseTimerHandle);
+	World->GetTimerManager().SetTimer(
+		ThreatDuckReleaseTimerHandle,
+		this,
+		&UGASAudioSubsystem::HandleThreatDuckRelease,
+		FMath::Max(0.05f, HoldSeconds),
+		false
+	);
+}
+
+void UGASAudioSubsystem::HandleThreatDuckRelease()
+{
+	bIsThreatDuckActive = false;
+	ActiveThreatPlayerSFXScale = 1.0f;
+}
+
 namespace
 {
 	void RetireLoopInstance(FGASManagedLoopInstance& Inst, const float FadeOutSeconds)
@@ -1411,7 +1455,13 @@ bool UGASAudioSubsystem::StartManagedLoop(
 
 	if (USoundBase* ChosenSound = SelectVariationNonRepeating(EventType, Row->SurfaceType.GetValue(), Entry))
 	{
-		const float Vol = FMath::Clamp(Entry.VolumeMultiplier * VolumeScale, 0.0f, 4.0f);
+		float ThreatAtten = 1.0f;
+		if (bIsThreatDuckActive
+			&& (IsPlayerWeaponAudioEvent(EventType) || EventType == EGASFeedbackEvent::Impact || EventType == EGASFeedbackEvent::Footstep))
+		{
+			ThreatAtten = ActiveThreatPlayerSFXScale;
+		}
+		const float Vol = FMath::Clamp(Entry.VolumeMultiplier * VolumeScale * ThreatAtten, 0.0f, 4.0f);
 		const float MinP = FMath::Min(Entry.PitchMin, Entry.PitchMax);
 		const float MaxP = FMath::Max(Entry.PitchMin, Entry.PitchMax);
 		const float Pitch = FMath::Clamp(FMath::FRandRange(MinP, MaxP), 0.2f, 3.0f);
@@ -1657,6 +1707,40 @@ bool UGASAudioSubsystem::SetManagedLoopPitchAndVolume(
 		else
 		{
 			Inst.AudioComp->SetVolumeMultiplier(TargetVol);
+		}
+		return true;
+	}
+	return false;
+}
+
+bool UGASAudioSubsystem::SetManagedLoopLowPassFilter(AActor* OwnerActor, FName LoopKey, const float CutoffHz)
+{
+	if (!OwnerActor)
+	{
+		return false;
+	}
+
+	if (LoopKey.IsNone())
+	{
+		LoopKey = FName(TEXT("DefaultLoop"));
+	}
+
+	const float ClampedHz = FMath::Clamp(CutoffHz, 200.0f, 20000.0f);
+	const bool bEnableLPF = (ClampedHz < 19500.0f);
+	for (FGASManagedLoopInstance& Inst : ActiveManagedLoops)
+	{
+		if (Inst.OwnerActor.Get() != OwnerActor || Inst.LoopKey != LoopKey)
+		{
+			continue;
+		}
+		if (!IsValid(Inst.AudioComp) || !Inst.AudioComp->IsPlaying())
+		{
+			return false;
+		}
+		Inst.AudioComp->SetLowPassFilterEnabled(bEnableLPF);
+		if (bEnableLPF)
+		{
+			Inst.AudioComp->SetLowPassFilterFrequency(ClampedHz);
 		}
 		return true;
 	}

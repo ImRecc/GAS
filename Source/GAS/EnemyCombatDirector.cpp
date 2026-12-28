@@ -4,6 +4,7 @@
 #include "Kismet/GameplayStatics.h"
 #include "Camera/PlayerCameraManager.h"
 #include "GameFramework/PlayerController.h"
+#include "CollisionQueryParams.h"
 #include "Engine/World.h"
 
 // ----------------------------------------------------------------------------
@@ -27,6 +28,8 @@ void UEnemyCombatDirector::Initialize(FSubsystemCollectionBase& Collection)
 	{
 		MaxMeleeTokens = Settings->MaxMeleeTokens;
 		MaxRangedTokens = Settings->MaxRangedTokens;
+		MaxSwarmLeapTokens = Settings->MaxSwarmLeapTokens;
+		SwarmLeapStaggerSeconds = Settings->SwarmLeapStaggerSeconds;
 		bEnableTokenTimeout = Settings->bEnableTokenTimeout;
 		TokenTimeoutDuration = Settings->TokenTimeoutDuration;
 		PreemptionStrategy = Settings->PreemptionStrategy;
@@ -35,12 +38,15 @@ void UEnemyCombatDirector::Initialize(FSubsystemCollectionBase& Collection)
 
 	ActiveTokens.Empty();
 	EQSLastQueryTimeMap.Empty();
+	ActiveDroneSlots.Empty();
+	LastSwarmLeapGrantTime = -10.0;
 }
 
 void UEnemyCombatDirector::Deinitialize()
 {
 	ActiveTokens.Empty();
 	EQSLastQueryTimeMap.Empty();
+	ActiveDroneSlots.Empty();
 	Super::Deinitialize();
 }
 
@@ -160,8 +166,19 @@ bool UEnemyCombatDirector::TryRequestAttackToken(AActor* EnemyActor, EEnemyToken
 		}
 	}
 
-	// 4. 检查当前配额是否未满
-	const int32 MaxCapacity = (TokenType == EEnemyTokenType::Melee) ? MaxMeleeTokens : MaxRangedTokens;
+	// 4. 检查 SwarmLeap 错峰门控与配额上限
+	const double CurrentTimeD = World->GetTimeSeconds();
+	if (TokenType == EEnemyTokenType::SwarmLeap && SwarmLeapStaggerSeconds > 0.0f)
+	{
+		if ((CurrentTimeD - LastSwarmLeapGrantTime) < static_cast<double>(SwarmLeapStaggerSeconds))
+		{
+			return false;
+		}
+	}
+
+	const int32 MaxCapacity = (TokenType == EEnemyTokenType::Melee)
+		? MaxMeleeTokens
+		: (TokenType == EEnemyTokenType::SwarmLeap ? MaxSwarmLeapTokens : MaxRangedTokens);
 	const int32 CurrentCount = CountActiveTokensOfType(TokenType);
 
 	if (CurrentCount < MaxCapacity)
@@ -172,6 +189,10 @@ bool UEnemyCombatDirector::TryRequestAttackToken(AActor* EnemyActor, EEnemyToken
 		NewRecord.TokenType = TokenType;
 		NewRecord.AcquireTimeSeconds = CurrentTime;
 		ActiveTokens.Add(NewRecord);
+		if (TokenType == EEnemyTokenType::SwarmLeap)
+		{
+			LastSwarmLeapGrantTime = CurrentTimeD;
+		}
 		return true;
 	}
 
@@ -268,6 +289,10 @@ bool UEnemyCombatDirector::TryRequestAttackToken(AActor* EnemyActor, EEnemyToken
 	NewRecord.TokenType = TokenType;
 	NewRecord.AcquireTimeSeconds = CurrentTime;
 	ActiveTokens.Add(NewRecord);
+	if (TokenType == EEnemyTokenType::SwarmLeap)
+	{
+		LastSwarmLeapGrantTime = CurrentTimeD;
+	}
 
 	return true;
 }
@@ -353,7 +378,9 @@ bool UEnemyCombatDirector::CanRequestAttackToken(AActor* EnemyActor, EEnemyToken
 	}
 
 	// 2. 令牌池有空位，直接允许探头准备抢牌
-	const int32 MaxCapacity = (TokenType == EEnemyTokenType::Melee) ? MaxMeleeTokens : MaxRangedTokens;
+	const int32 MaxCapacity = (TokenType == EEnemyTokenType::Melee)
+		? MaxMeleeTokens
+		: (TokenType == EEnemyTokenType::SwarmLeap ? MaxSwarmLeapTokens : MaxRangedTokens);
 	if (LiveCount < MaxCapacity)
 	{
 		return true;
@@ -426,10 +453,12 @@ FString UEnemyCombatDirector::GetActiveTokenDebugString() const
 {
 	const int32 MeleeCount = CountActiveTokensOfType(EEnemyTokenType::Melee);
 	const int32 RangedCount = CountActiveTokensOfType(EEnemyTokenType::Ranged);
+	const int32 SwarmCount = CountActiveTokensOfType(EEnemyTokenType::SwarmLeap);
 
-	return FString::Printf(TEXT("Melee: %d/%d | Ranged: %d/%d (Total Active: %d)"),
+	return FString::Printf(TEXT("Melee: %d/%d | Ranged: %d/%d | SwarmLeap: %d/%d (Total Active: %d)"),
 		MeleeCount, MaxMeleeTokens,
 		RangedCount, MaxRangedTokens,
+		SwarmCount, MaxSwarmLeapTokens,
 		ActiveTokens.Num());
 }
 
@@ -444,6 +473,189 @@ void UEnemyCombatDirector::SetMaxMeleeTokens(int32 NewMax)
 void UEnemyCombatDirector::SetMaxRangedTokens(int32 NewMax)
 {
 	MaxRangedTokens = FMath::Max(1, NewMax);
+}
+
+void UEnemyCombatDirector::SetMaxSwarmLeapTokens(int32 NewMax)
+{
+	MaxSwarmLeapTokens = FMath::Max(1, NewMax);
+}
+
+void UEnemyCombatDirector::SetSwarmLeapStaggerSeconds(float NewSeconds)
+{
+	SwarmLeapStaggerSeconds = FMath::Max(0.0f, NewSeconds);
+}
+
+void UEnemyCombatDirector::ReleaseDroneOverheadSlot(AActor* DroneActor)
+{
+	if (!DroneActor)
+	{
+		return;
+	}
+	for (int32 i = ActiveDroneSlots.Num() - 1; i >= 0; --i)
+	{
+		if (!ActiveDroneSlots[i].DroneActor.IsValid() || ActiveDroneSlots[i].DroneActor.Get() == DroneActor)
+		{
+			ActiveDroneSlots.RemoveAt(i);
+		}
+	}
+}
+
+bool UEnemyCombatDirector::RequestDroneOverheadSlot(
+	AActor* DroneActor,
+	AActor* TargetActor,
+	float MinRadius,
+	float MaxRadius,
+	float MinHeightAboveTarget,
+	float MaxHeightAboveTarget,
+	FVector& OutSlotWorldLocation)
+{
+	OutSlotWorldLocation = FVector::ZeroVector;
+	UWorld* World = GetWorld();
+	if (!DroneActor || !IsValid(TargetActor) || !World)
+	{
+		return false;
+	}
+
+	const float NowSec = World->GetTimeSeconds();
+	int32 PrevSector = INDEX_NONE;
+	for (int32 i = ActiveDroneSlots.Num() - 1; i >= 0; --i)
+	{
+		const FDroneOverheadSlotRecord& Rec = ActiveDroneSlots[i];
+		if (!Rec.DroneActor.IsValid() || (NowSec - Rec.AssignTimeSec) > 12.0f)
+		{
+			ActiveDroneSlots.RemoveAt(i);
+			continue;
+		}
+		if (Rec.DroneActor.Get() == DroneActor)
+		{
+			PrevSector = Rec.SectorIndex;
+		}
+	}
+
+	FVector ViewForward2D = TargetActor->GetActorForwardVector().GetSafeNormal2D();
+	if (const APlayerCameraManager* CamMgr = UGameplayStatics::GetPlayerCameraManager(World, 0))
+	{
+		const FVector CamFwd = CamMgr->GetCameraRotation().Vector().GetSafeNormal2D();
+		if (!CamFwd.IsNearlyZero())
+		{
+			ViewForward2D = CamFwd;
+		}
+	}
+	if (ViewForward2D.IsNearlyZero())
+	{
+		ViewForward2D = FVector::ForwardVector;
+	}
+	const float BaseYawRad = FMath::Atan2(ViewForward2D.Y, ViewForward2D.X);
+	const FVector TargetLoc = TargetActor->GetActorLocation();
+	const FVector TargetChest = TargetLoc + FVector(0.0f, 0.0f, 50.0f);
+
+	const float SafeMinR = FMath::Max(220.0f, FMath::Min(MinRadius, MaxRadius));
+	const float SafeMaxR = FMath::Max(SafeMinR, MaxRadius);
+	const float SafeMinH = FMath::Min(MinHeightAboveTarget, MaxHeightAboveTarget);
+	const float SafeMaxH = FMath::Max(SafeMinH, MaxHeightAboveTarget);
+
+	constexpr int32 NumSectors = 8;
+	constexpr float SectorStepRad = (2.0f * PI) / static_cast<float>(NumSectors);
+
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(DroneOverheadSlot), false, DroneActor);
+	Params.AddIgnoredActor(TargetActor);
+
+	int32 BestSector = 0;
+	float BestScore = -FLT_MAX;
+	FVector BestPos = TargetLoc + FVector(0.0f, 0.0f, SafeMinH);
+
+	for (int32 Sector = 0; Sector < NumSectors; ++Sector)
+	{
+		const float AngleRad = BaseYawRad + Sector * SectorStepRad;
+		const FVector Dir2D(FMath::Cos(AngleRad), FMath::Sin(AngleRad), 0.0f);
+		const float CandRadius = FMath::FRandRange(SafeMinR, SafeMaxR);
+		const float CandHeight = FMath::FRandRange(SafeMinH, SafeMaxH);
+
+		FVector CandPos = TargetLoc + Dir2D * CandRadius + FVector(0.0f, 0.0f, CandHeight);
+
+		// 1. 水平墙体回退：避免把槽位放到厚墙外侧
+		const FVector ProbeStart = TargetLoc + FVector(0.0f, 0.0f, CandHeight * 0.7f);
+		FHitResult WallHit;
+		if (World->LineTraceSingleByChannel(WallHit, ProbeStart, CandPos, ECC_WorldStatic, Params))
+		{
+			CandPos = WallHit.ImpactPoint - (CandPos - ProbeStart).GetSafeNormal() * 140.0f;
+		}
+
+		// 2. 天花板净空限制：防止贴顶穿模
+		FHitResult CeilHit;
+		if (World->LineTraceSingleByChannel(CeilHit, CandPos, CandPos + FVector(0.0f, 0.0f, 120.0f), ECC_WorldStatic, Params))
+		{
+			CandPos.Z = FMath::Min(CandPos.Z, CeilHit.ImpactPoint.Z - 95.0f);
+		}
+
+		float Score = FMath::FRandRange(-0.25f, 0.25f);
+
+		// 视野前侧/侧翼加分
+		if (FVector::DotProduct(ViewForward2D, Dir2D) >= -0.2f)
+		{
+			Score += 0.8f;
+		}
+
+		// 防扎堆与鼓励换位
+		for (const FDroneOverheadSlotRecord& Rec : ActiveDroneSlots)
+		{
+			if (Rec.DroneActor.Get() == DroneActor)
+			{
+				continue;
+			}
+			const int32 DeltaSector = FMath::Min(FMath::Abs(Rec.SectorIndex - Sector), NumSectors - FMath::Abs(Rec.SectorIndex - Sector));
+			if (DeltaSector == 0)
+			{
+				Score -= 4.0f;
+			}
+			else if (DeltaSector == 1)
+			{
+				Score -= 1.5f;
+			}
+		}
+		if (PrevSector == Sector)
+		{
+			Score -= 0.6f;
+		}
+
+		// 对目标有直通视野加分
+		FHitResult LosHit;
+		const bool bBlockedLos = World->LineTraceSingleByChannel(LosHit, CandPos, TargetChest, ECC_Visibility, Params);
+		if (!bBlockedLos || LosHit.GetActor() == TargetActor)
+		{
+			Score += 3.0f;
+		}
+
+		if (Score > BestScore)
+		{
+			BestScore = Score;
+			BestSector = Sector;
+			BestPos = CandPos;
+		}
+	}
+
+	bool bUpdated = false;
+	for (FDroneOverheadSlotRecord& Rec : ActiveDroneSlots)
+	{
+		if (Rec.DroneActor.Get() == DroneActor)
+		{
+			Rec.SectorIndex = BestSector;
+			Rec.AssignTimeSec = NowSec;
+			bUpdated = true;
+			break;
+		}
+	}
+	if (!bUpdated)
+	{
+		FDroneOverheadSlotRecord NewRec;
+		NewRec.DroneActor = DroneActor;
+		NewRec.SectorIndex = BestSector;
+		NewRec.AssignTimeSec = NowSec;
+		ActiveDroneSlots.Add(NewRec);
+	}
+
+	OutSlotWorldLocation = BestPos;
+	return true;
 }
 
 void UEnemyCombatDirector::SetTokenTimeoutEnabled(bool bEnabled)

@@ -7,6 +7,7 @@
 #include "GameplayTagContainer.h"
 #include "GA_Bot_KamikazeExplode.generated.h"
 
+class UCameraShakeBase;
 class UMaterialInstanceDynamic;
 class USceneComponent;
 class UNiagaraSystem;
@@ -28,9 +29,29 @@ class GAS_API UGA_Bot_KamikazeExplode : public UGameplayAbility
 public:
 	UGA_Bot_KamikazeExplode();
 
-	/** false = 贴地蜘蛛前扑自爆；true = 无人机 3D 直线俯冲撞击 */
+	/** false = 贴地蜘蛛前扑/高抛自爆；true = 无人机 3D 直线俯冲撞击 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Mode")
 	bool bIs3DDive = false;
+
+	/** 地面蜘蛛是否使用固定飞行时长闭式高抛抛物线自爆 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Ground")
+	bool bUseBallisticLeap = false;
+
+	/** 高抛自爆固定滞空时长（秒） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Ground", meta = (ClampMin = "0.30"))
+	float BallisticFlightTimeSeconds = 0.77f;
+
+	/** 高抛自爆对目标水平速度的提前量系数 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Ground", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float BallisticLeadFactor = 0.35f;
+
+	/** 高抛自爆水平速度上限（cm/s） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Ground", meta = (ClampMin = "200.0"))
+	float BallisticMaxHorizSpeed = 1150.0f;
+
+	/** 小于该距离时改走贴脸直扑兜底（cm） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Ground", meta = (ClampMin = "50.0"))
+	float BallisticPointBlankDistCm = 240.0f;
 
 	/** 起爆前高亮度红光预警时长（秒，给玩家反应/打断窗口） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Timing", meta = (ClampMin = "0.05"))
@@ -84,6 +105,42 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback")
 	TObjectPtr<UNiagaraSystem> ExplosionVFX = nullptr;
 
+	/** 引爆粒子特效缩放 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback")
+	FVector ExplosionVFXScale = FVector(1.0f, 1.0f, 1.0f);
+
+	/** 引爆摄像机震动类（为空时自动加载 CS_Explosion_C） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback")
+	TSubclassOf<UCameraShakeBase> ExplosionCameraShakeClass;
+
+	/** 震屏内半径（满强度距离，cm） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "0.0"))
+	float CameraShakeInnerRadius = 250.0f;
+
+	/** 震屏外半径（归零距离，cm） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "10.0"))
+	float CameraShakeOuterRadius = 1200.0f;
+
+	/** 震屏衰减指数 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "0.1"))
+	float CameraShakeFalloff = 1.0f;
+
+	/** 引爆无阴影瞬态火光颜色 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback")
+	FLinearColor ImpactFlashColor = FLinearColor(1.0f, 0.42f, 0.08f, 1.0f);
+
+	/** 引爆瞬态火光强度 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "0.0"))
+	float ImpactFlashIntensity = 9000.0f;
+
+	/** 引爆瞬态火光半径（cm） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "50.0"))
+	float ImpactFlashRadius = 650.0f;
+
+	/** 引爆瞬态火光寿命（秒） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "0.02"))
+	float ImpactFlashLifeTime = 0.12f;
+
 protected:
 	virtual void ActivateAbility(
 		const FGameplayAbilitySpecHandle Handle,
@@ -132,5 +189,6 @@ private:
 
 	float WarningElapsedSeconds = 0.0f;
 	float AttackElapsedSeconds = 0.0f;
+	float ActiveMaxAttackSeconds = 0.90f;
 	bool bHasDetonated = false;
 };

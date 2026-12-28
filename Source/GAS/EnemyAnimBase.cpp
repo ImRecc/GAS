@@ -9,11 +9,15 @@
 #include "Animation/AnimMontage.h"
 #include "Animation/AnimSequence.h"
 #include "CombatJuiceSubsystem.h"
+#include "Components/MaterialBillboardComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SphereComponent.h"
 #include "DoomBaseCharacter.h"
+#include "Engine/CollisionProfile.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
+#include "GASAudioSubsystem.h"
+#include "TimerManager.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Materials/MaterialInterface.h"
@@ -652,6 +656,7 @@ bool UEnemyRigDriverComponent::PrepareUnifiedDeath(AActor* KillerActor, float& O
 	{
 		WeakspotSphereComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	}
+	StopSniperGlint();
 
 	UAnimMontage* DeathMontage = GetRandomDeathMontage();
 	const float MontageLen = DeathMontage ? PlayDriverMontage(DeathMontage, 1.0f) : 0.0f;
@@ -755,4 +760,215 @@ bool UEnemyRigDriverComponent::GetStandardSocketTransform(FName SocketName, FTra
 
 	OutTransform = VisualMesh->GetComponentTransform();
 	return false;
+}
+
+void UEnemyRigDriverComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	StopSniperGlint();
+	Super::EndPlay(EndPlayReason);
+}
+
+void UEnemyRigDriverComponent::EnsureSniperGlintComponent()
+{
+	if (IsValid(SniperGlintComp))
+	{
+		return;
+	}
+
+	AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return;
+	}
+
+	ACharacter* Char = Cast<ACharacter>(Owner);
+	USkeletalMeshComponent* VisualMesh = Char ? Char->GetMesh() : nullptr;
+	USceneComponent* AttachParent = VisualMesh ? static_cast<USceneComponent*>(VisualMesh) : Owner->GetRootComponent();
+	if (!AttachParent)
+	{
+		return;
+	}
+
+	SniperGlintComp = NewObject<UMaterialBillboardComponent>(Owner, TEXT("BF4_SniperGlintBillboard"));
+	if (!SniperGlintComp)
+	{
+		return;
+	}
+
+	SniperGlintComp->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);
+	SniperGlintComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	SniperGlintComp->SetCastShadow(false);
+	SniperGlintComp->SetReceivesDecals(false);
+	SniperGlintComp->bVisibleInReflectionCaptures = false;
+	SniperGlintComp->SetHiddenInGame(true);
+	SniperGlintComp->SetVisibility(false);
+
+	FName AttachSocket = NAME_None;
+	if (VisualMesh)
+	{
+		TArray<FName> Candidates;
+		if (AnimProfile && !AnimProfile->MuzzleSocketName.IsNone())
+		{
+			Candidates.Add(AnimProfile->MuzzleSocketName);
+		}
+		Candidates.Append({ FName("Socket_Muzzle"), FName("Muzzle_01"), FName("Muzzle"), FName("Muzzle_03"), FName("hand_rSocket"), FName("FX_Head"), FName("head") });
+		FindFirstExistingSocketName(VisualMesh, Candidates, AttachSocket);
+	}
+
+	SniperGlintComp->SetupAttachment(AttachParent, AttachSocket);
+	SniperGlintComp->RegisterComponent();
+	if (AttachSocket.IsNone())
+	{
+		SniperGlintComp->SetRelativeLocation(FVector(40.0f, 0.0f, 65.0f));
+	}
+
+	if (UMaterialInterface* GlintMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Core/VFX/M_GAS_SniperGlint.M_GAS_SniperGlint")))
+	{
+		SniperGlintComp->AddElement(GlintMat, nullptr, false, GlintInitialSizeCm, GlintInitialSizeCm, nullptr);
+	}
+}
+
+void UEnemyRigDriverComponent::SetSniperGlintBillboardSize(float SizeCm)
+{
+	if (!IsValid(SniperGlintComp) || SniperGlintComp->Elements.Num() == 0)
+	{
+		return;
+	}
+	const float Clamped = FMath::Max(4.0f, SizeCm);
+	SniperGlintComp->Elements[0].BaseSizeX = Clamped;
+	SniperGlintComp->Elements[0].BaseSizeY = Clamped;
+	SniperGlintComp->MarkRenderStateDirty();
+}
+
+void UEnemyRigDriverComponent::StartSniperGlint(float InitialSizeCm, float MaxSizeCm, float RampDurationSec)
+{
+	AActor* Owner = GetOwner();
+	UWorld* World = Owner ? Owner->GetWorld() : nullptr;
+	if (!Owner || !World)
+	{
+		return;
+	}
+
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Owner))
+	{
+		if (DoomChar->bIsDead)
+		{
+			StopSniperGlint();
+			return;
+		}
+	}
+
+	if (const UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(Owner))
+	{
+		static const FGameplayTag StaggerTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+		if (StaggerTag.IsValid() && ASC->HasMatchingGameplayTag(StaggerTag))
+		{
+			StopSniperGlint();
+			return;
+		}
+	}
+
+	EnsureSniperGlintComponent();
+	if (!IsValid(SniperGlintComp))
+	{
+		return;
+	}
+
+	GlintInitialSizeCm = FMath::Max(6.0f, InitialSizeCm);
+	GlintMaxSizeCm = FMath::Max(GlintInitialSizeCm, MaxSizeCm);
+	GlintRampDurationSec = FMath::Max(0.08f, RampDurationSec);
+	GlintElapsedSec = 0.0f;
+	bSniperGlintActive = true;
+
+	SetSniperGlintBillboardSize(GlintInitialSizeCm);
+	SniperGlintComp->SetHiddenInGame(false);
+	SniperGlintComp->SetVisibility(true);
+
+	World->GetTimerManager().SetTimer(
+		GlintTickTimerHandle,
+		this,
+		&UEnemyRigDriverComponent::TickSniperGlint,
+		0.03f,
+		true
+	);
+}
+
+void UEnemyRigDriverComponent::TickSniperGlint()
+{
+	AActor* Owner = GetOwner();
+	if (!bSniperGlintActive || !Owner || !IsValid(SniperGlintComp))
+	{
+		StopSniperGlint();
+		return;
+	}
+
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Owner))
+	{
+		if (DoomChar->bIsDead)
+		{
+			StopSniperGlint();
+			return;
+		}
+	}
+
+	if (const UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(Owner))
+	{
+		static const FGameplayTag StaggerTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+		if (StaggerTag.IsValid() && ASC->HasMatchingGameplayTag(StaggerTag))
+		{
+			StopSniperGlint();
+			return;
+		}
+	}
+
+	GlintElapsedSec += 0.03f;
+	const float Alpha = FMath::Clamp(GlintElapsedSec / GlintRampDurationSec, 0.0f, 1.0f);
+	const float Eased = Alpha * Alpha;
+	SetSniperGlintBillboardSize(FMath::Lerp(GlintInitialSizeCm, GlintMaxSizeCm, Eased));
+}
+
+void UEnemyRigDriverComponent::TriggerSniperGlintFlash(float FlashSizeCm, bool bPlayLockAudio)
+{
+	AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return;
+	}
+
+	EnsureSniperGlintComponent();
+	if (IsValid(SniperGlintComp))
+	{
+		SniperGlintComp->SetHiddenInGame(false);
+		SniperGlintComp->SetVisibility(true);
+		SetSniperGlintBillboardSize(FlashSizeCm);
+	}
+	bSniperGlintActive = true;
+
+	if (bPlayLockAudio)
+	{
+		if (UGASAudioSubsystem* AudioSub = Owner->GetWorld() ? Owner->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+		{
+			FTransform MuzzleTf;
+			GetStandardSocketTransform(FName("Socket_Muzzle"), MuzzleTf);
+			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::SniperLockWarning, MuzzleTf.GetLocation(), Owner, 1.05f, 1.0f);
+			AudioSub->TriggerThreatPriorityDuck(0.70f, 0.38f, 0.55f);
+		}
+	}
+}
+
+void UEnemyRigDriverComponent::StopSniperGlint()
+{
+	if (AActor* Owner = GetOwner())
+	{
+		if (UWorld* World = Owner->GetWorld())
+		{
+			World->GetTimerManager().ClearTimer(GlintTickTimerHandle);
+		}
+	}
+	bSniperGlintActive = false;
+	if (IsValid(SniperGlintComp))
+	{
+		SniperGlintComp->SetVisibility(false);
+		SniperGlintComp->SetHiddenInGame(true);
+	}
 }

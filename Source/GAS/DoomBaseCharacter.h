@@ -9,6 +9,7 @@
 
 class UAbilitySystemComponent;
 class UCameraComponent;
+class UCameraShakeBase;
 class UDoomAttributeSet;
 class UGameplayAbility;
 class UNiagaraComponent;
@@ -165,6 +166,29 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "GAS|Feedback")
 	void RequestTargetFOV(float NewTargetFOV, float InterpSpeed = 10.0f);
 
+	/** 开火/爆发瞬时 FOV 微脉冲（自动尊重霰弹副模式/钩爪 FOV 状态） */
+	UFUNCTION(BlueprintCallable, Category = "GAS|Feedback")
+	void TriggerFOVPulse(float DeltaFOVDeg = 2.0f, float HoldTimeSec = 0.045f, float ReturnInterpSpeed = 16.0f);
+
+	/** 受击方向性镜头倾斜 + CS_PlayerHurt 震屏 */
+	UFUNCTION(BlueprintCallable, Category = "GAS|Feedback")
+	void TriggerDirectionalHurtKick(AActor* DamageCauser, float KickRollDeg = 3.6f);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Feedback|Camera")
+	bool bEnableStrafeCameraRoll = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Feedback|Camera", meta = (ClampMin = "0.0", ClampMax = "6.0"))
+	float MaxStrafeRollDeg = 2.4f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Feedback|Camera", meta = (ClampMin = "1.0", ClampMax = "3.0"))
+	float DashRollMultiplier = 1.9f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Feedback|Camera", meta = (ClampMin = "1.0"))
+	float StrafeRollInterpSpeed = 9.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Feedback|Camera")
+	TSubclassOf<UCameraShakeBase> PlayerHurtCameraShakeClass;
+
 	UFUNCTION(BlueprintPure, Category = "GAS|Feedback")
 	UCameraComponent* GetFirstPersonCameraComponent() const;
 
@@ -245,4 +269,8 @@ protected:
 	float CurrentProceduralCameraRollDeg = 0.0f;
 	float TargetProceduralCameraRollDeg = 0.0f;
 	float CameraRollInterpSpeed = 10.0f;
+	float CurrentStrafeRollDeg = 0.0f;
+	float CurrentHurtRollDeg = 0.0f;
+	float SavedBaseFOVForPulse = 90.0f;
+	FTimerHandle FOVPulseRestoreTimerHandle;
 };

@@ -10,6 +10,8 @@
 #include "Components/StaticMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Camera/CameraComponent.h"
+#include "Camera/CameraShakeBase.h"
+#include "GameFramework/PlayerController.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Engine/CollisionProfile.h"
 #include "Engine/StaticMesh.h"
@@ -171,7 +173,50 @@ void ADoomBaseCharacter::Tick(float DeltaTime)
 				if (bHasCachedCameraBaseRoll)
 				{
 					FRotator CamRelRot = FPCam->GetRelativeRotation();
-					CamRelRot.Roll = CachedCameraBaseRelRoll;
+					CamRelRot.Roll = CachedCameraBaseRelRoll + CurrentStrafeRollDeg + CurrentHurtRollDeg;
+					FPCam->SetRelativeRotation(CamRelRot);
+				}
+			}
+		}
+	}
+
+	// 1b. 常规左右横移/冲刺 Roll + 受击方向性镜头倾斜衰减（仅本地玩家）
+	if (IsPlayerControlled() && !bIsDead)
+	{
+		const float SafeRollDt = FMath::Clamp(DeltaTime, 0.0005f, 0.033f);
+		float TargetStrafeRoll = 0.0f;
+		if (bEnableStrafeCameraRoll)
+		{
+			const float BaseSpeed = (GetCharacterMovement() && GetCharacterMovement()->MaxWalkSpeed > 100.0f)
+				? GetCharacterMovement()->MaxWalkSpeed
+				: 650.0f;
+			const float RightVel = FVector::DotProduct(GetVelocity(), GetActorRightVector());
+			const float RightAlpha = FMath::Clamp(RightVel / FMath::Max(400.0f, BaseSpeed), -1.0f, 1.0f);
+			float RollMult = 1.0f;
+			if (AbilitySystemComponent)
+			{
+				static const FGameplayTag DashTag = FGameplayTag::RequestGameplayTag(FName("State.Dashing"), false);
+				if (DashTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(DashTag))
+				{
+					RollMult = DashRollMultiplier;
+				}
+			}
+			TargetStrafeRoll = RightAlpha * MaxStrafeRollDeg * RollMult;
+		}
+
+		CurrentStrafeRollDeg = FMath::FInterpTo(CurrentStrafeRollDeg, TargetStrafeRoll, SafeRollDt, StrafeRollInterpSpeed);
+		CurrentHurtRollDeg = FMath::FInterpTo(CurrentHurtRollDeg, 0.0f, SafeRollDt, 14.0f);
+
+		if (UCameraComponent* FPCam = GetFirstPersonCameraComponent())
+		{
+			EnsureProceduralFPCaches();
+			if (bHasCachedCameraBaseRoll)
+			{
+				const float CombinedRoll = CurrentProceduralCameraRollDeg + CurrentStrafeRollDeg + CurrentHurtRollDeg;
+				FRotator CamRelRot = FPCam->GetRelativeRotation();
+				if (FMath::Abs(CombinedRoll) > 0.01f || FMath::Abs(CamRelRot.Roll - CachedCameraBaseRelRoll) > 0.01f)
+				{
+					CamRelRot.Roll = CachedCameraBaseRelRoll + CombinedRoll;
 					FPCam->SetRelativeRotation(CamRelRot);
 				}
 			}
@@ -805,5 +850,85 @@ void ADoomBaseCharacter::RequestTargetFOV(float NewTargetFOV, float InterpSpeed)
 	if (UCameraComponent* FPCam = GetFirstPersonCameraComponent())
 	{
 		FPCam->SetFieldOfView(NewTargetFOV);
+	}
+}
+
+void ADoomBaseCharacter::TriggerFOVPulse(float DeltaFOVDeg, float HoldTimeSec, float ReturnInterpSpeed)
+{
+	if (!IsPlayerControlled() || bIsDead)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	if (AbilitySystemComponent)
+	{
+		static const FGameplayTag AltTag = FGameplayTag::RequestGameplayTag(FName("State.Weapon.ShotgunAlt"), false);
+		static const FGameplayTag GrappleTag = FGameplayTag::RequestGameplayTag(FName("State.Movement.Grappling"), false);
+		if ((AltTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(AltTag))
+			|| (GrappleTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(GrappleTag)))
+		{
+			return;
+		}
+	}
+
+	if (!World->GetTimerManager().IsTimerActive(FOVPulseRestoreTimerHandle))
+	{
+		SavedBaseFOVForPulse = 90.0f;
+		if (const FFloatProperty* FP = FindFProperty<FFloatProperty>(GetClass(), TEXT("DefaultFOV")))
+		{
+			SavedBaseFOVForPulse = FP->GetPropertyValue_InContainer(this);
+		}
+		else if (const FDoubleProperty* DP = FindFProperty<FDoubleProperty>(GetClass(), TEXT("DefaultFOV")))
+		{
+			SavedBaseFOVForPulse = static_cast<float>(DP->GetPropertyValue_InContainer(this));
+		}
+	}
+
+	RequestTargetFOV(SavedBaseFOVForPulse + DeltaFOVDeg, 45.0f);
+
+	const float RestoreSpeed = FMath::Max(1.0f, ReturnInterpSpeed);
+	World->GetTimerManager().SetTimer(
+		FOVPulseRestoreTimerHandle,
+		FTimerDelegate::CreateWeakLambda(this, [this, RestoreSpeed]()
+		{
+			RequestTargetFOV(SavedBaseFOVForPulse, RestoreSpeed);
+		}),
+		FMath::Clamp(HoldTimeSec, 0.02f, 0.25f),
+		false
+	);
+}
+
+void ADoomBaseCharacter::TriggerDirectionalHurtKick(AActor* DamageCauser, float KickRollDeg)
+{
+	if (!IsPlayerControlled() || bIsDead)
+	{
+		return;
+	}
+
+	float SideSign = FMath::RandBool() ? 1.0f : -1.0f;
+	if (IsValid(DamageCauser) && DamageCauser != this)
+	{
+		const FVector ToAttacker = (DamageCauser->GetActorLocation() - GetActorLocation()).GetSafeNormal2D();
+		const float DotRight = FVector::DotProduct(ToAttacker, GetActorRightVector().GetSafeNormal2D());
+		SideSign = (DotRight >= 0.0f) ? -1.0f : 1.0f;
+	}
+	CurrentHurtRollDeg = FMath::Clamp(CurrentHurtRollDeg + SideSign * FMath::Abs(KickRollDeg), -6.5f, 6.5f);
+
+	TSubclassOf<UCameraShakeBase> ShakeClass = PlayerHurtCameraShakeClass;
+	if (!ShakeClass)
+	{
+		ShakeClass = LoadClass<UCameraShakeBase>(nullptr, TEXT("/Game/Core/Feedback/cameraShake/CS_PlayerHurt.CS_PlayerHurt_C"));
+	}
+	if (ShakeClass)
+	{
+		if (APlayerController* PC = Cast<APlayerController>(GetController()))
+		{
+			PC->ClientStartCameraShake(ShakeClass, 1.0f);
+		}
 	}
 }

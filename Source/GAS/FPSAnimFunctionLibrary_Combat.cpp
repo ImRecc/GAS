@@ -22,6 +22,10 @@
 #include "CollisionQueryParams.h"
 #include "Engine/OverlapResult.h"
 #include "Components/PrimitiveComponent.h"
+#include "Components/SceneComponent.h"
+#include "Camera/PlayerCameraManager.h"
+#include "GameFramework/PlayerController.h"
+#include "ProjectileVisualConvergenceComponent.h"
 
 // ----------------------------------------------------------------------------
 // 对目标施加统一伤害 (自动兼容 GAS ASC 目标与传统 UE 目标，支持触发受击 GameplayEvent)
@@ -91,9 +95,13 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 								const APawn* InstPawn = Cast<APawn>(InstigatorActor);
 								if (InstPawn && InstPawn->IsPlayerControlled() && (bIsWeakspot || DamageAmount >= 28.0f))
 								{
-									JuiceSub->TriggerHitstop(bIsWeakspot ? 0.048f : 0.032f, 0.06f);
+									JuiceSub->TriggerHitstop(bIsWeakspot ? 0.025f : 0.028f, 0.06f);
 								}
 							}
+						}
+						else if (ADoomBaseCharacter* VictimDoom = Cast<ADoomBaseCharacter>(TargetActor))
+						{
+							VictimDoom->TriggerDirectionalHurtKick(InstigatorActor, 3.6f);
 						}
 					}
 				}
@@ -448,203 +456,131 @@ int32 UFPSAnimFunctionLibrary::CFLF_ExplodeRadialDamage(
 	return DamagedCount;
 }
 
-namespace ShotgunTraceInternal
+// ----------------------------------------------------------------------------
+// 玩家逻辑开火解算（摄像机轴 + 40cm 防穿墙短扫掠 + 枪口世界坐标）
+// ----------------------------------------------------------------------------
+void UFPSAnimFunctionLibrary::CFLF_ResolvePlayerFireAimSolution(
+	AActor* PlayerActor,
+	USceneComponent* WeaponMesh,
+	FName MuzzleSocketName,
+	float ForwardOffsetCm,
+	float WallBackoffCm,
+	float SweepRadiusCm,
+	FVector& OutLogicalOrigin,
+	FVector& OutLogicalDir,
+	FVector& OutMuzzleLocation)
 {
-	void ResolveActorFaction(const AActor* Actor, const FGameplayTag& PlayerTag, const FGameplayTag& EnemyTag, bool& bOutIsPlayer, bool& bOutIsEnemy)
+	OutLogicalOrigin = FVector::ZeroVector;
+	OutLogicalDir = FVector::ForwardVector;
+	OutMuzzleLocation = FVector::ZeroVector;
+
+	if (!PlayerActor)
 	{
-		bOutIsPlayer = false;
-		bOutIsEnemy = false;
-		if (!Actor)
-		{
-			return;
-		}
+		return;
+	}
 
-		if (UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(const_cast<AActor*>(Actor)))
-		{
-			bOutIsPlayer = PlayerTag.IsValid() && ASC->HasMatchingGameplayTag(PlayerTag);
-			bOutIsEnemy = EnemyTag.IsValid() && ASC->HasMatchingGameplayTag(EnemyTag);
-			return;
-		}
+	FVector EyeLoc = PlayerActor->GetActorLocation();
+	FVector Forward = PlayerActor->GetActorForwardVector();
 
-		if (const APawn* Pawn = Cast<APawn>(Actor))
+	if (const APawn* Pawn = Cast<APawn>(PlayerActor))
+	{
+		if (const APlayerController* PC = Cast<APlayerController>(Pawn->GetController()))
 		{
-			bOutIsPlayer = Pawn->IsPlayerControlled();
-			bOutIsEnemy = !bOutIsPlayer;
+			if (PC->PlayerCameraManager)
+			{
+				EyeLoc = PC->PlayerCameraManager->GetCameraLocation();
+				Forward = PC->PlayerCameraManager->GetCameraRotation().Vector();
+			}
+			else
+			{
+				EyeLoc = Pawn->GetPawnViewLocation();
+				Forward = Pawn->GetBaseAimRotation().Vector();
+			}
+		}
+		else
+		{
+			EyeLoc = Pawn->GetPawnViewLocation();
+			Forward = Pawn->GetBaseAimRotation().Vector();
 		}
 	}
+	else
+	{
+		FRotator EyeRot = FRotator::ZeroRotator;
+		PlayerActor->GetActorEyesViewPoint(EyeLoc, EyeRot);
+		Forward = EyeRot.Vector();
+	}
+
+	Forward = Forward.GetSafeNormal();
+	if (Forward.IsNearlyZero())
+	{
+		Forward = FVector::ForwardVector;
+	}
+
+	const float SafeForwardOffset = FMath::Max(0.0f, ForwardOffsetCm);
+	const float SafeBackoff = FMath::Max(0.0f, WallBackoffCm);
+	const float SafeRadius = FMath::Max(1.0f, SweepRadiusCm);
+
+	OutLogicalOrigin = EyeLoc + Forward * SafeForwardOffset;
+
+	if (UWorld* World = PlayerActor->GetWorld(); World && SafeForwardOffset > 0.0f)
+	{
+		FHitResult Hit;
+		FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(ResolvePlayerFireAim), false, PlayerActor);
+		QueryParams.AddIgnoredActor(PlayerActor);
+		if (WeaponMesh && WeaponMesh->GetOwner() && WeaponMesh->GetOwner() != PlayerActor)
+		{
+			QueryParams.AddIgnoredActor(WeaponMesh->GetOwner());
+		}
+
+		const FVector SweepEnd = EyeLoc + Forward * SafeForwardOffset;
+		const bool bHit = World->SweepSingleByChannel(
+			Hit,
+			EyeLoc,
+			SweepEnd,
+			FQuat::Identity,
+			ECC_Visibility,
+			FCollisionShape::MakeSphere(SafeRadius),
+			QueryParams
+		);
+
+		if (bHit)
+		{
+			OutLogicalOrigin = EyeLoc + Forward * FMath::Max(0.0f, Hit.Distance - SafeBackoff);
+		}
+	}
+
+	OutLogicalDir = Forward;
+	OutMuzzleLocation = (WeaponMesh && !MuzzleSocketName.IsNone() && WeaponMesh->DoesSocketExist(MuzzleSocketName))
+		? WeaponMesh->GetSocketLocation(MuzzleSocketName)
+		: OutLogicalOrigin;
 }
 
 // ----------------------------------------------------------------------------
-// 龙息霰弹 9 丸固定环形散射射线（1中心 + 3内圈 + 5外圈，聚合伤害与弱点倍率）
+// 触发弹丸枪口 80ms 视觉收敛（自动复用或动态挂载收敛组件）
 // ----------------------------------------------------------------------------
-int32 UFPSAnimFunctionLibrary::CFLF_FireShotgunPatternTraces(
-	const UObject* WorldContextObject,
-	AActor* InstigatorActor,
-	AActor* IgnoreWeaponActor,
-	FVector TraceStart,
-	FVector AimDirection,
-	float Range,
-	float SpreadHalfAngleDeg,
-	float PelletDamage,
-	float WeakspotMultiplier,
-	float JitterDegrees,
-	bool bDrawDebug,
-	TArray<FVector>& OutHitLocations,
-	TArray<FVector>& OutHitNormals,
-	bool& bOutHitAnyWeakspot)
+void UFPSAnimFunctionLibrary::CFLF_InitProjectileVisualConvergence(
+	AActor* ProjectileActor,
+	FVector MuzzleWorldLocation,
+	float ConvergeDuration)
 {
-	OutHitLocations.Reset();
-	OutHitNormals.Reset();
-	bOutHitAnyWeakspot = false;
-
-	UWorld* World = WorldContextObject
-		? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::LogAndReturnNull)
-		: nullptr;
-	if (!World && InstigatorActor)
+	if (!IsValid(ProjectileActor))
 	{
-		World = InstigatorActor->GetWorld();
-	}
-	if (!World)
-	{
-		return 0;
+		return;
 	}
 
-	// 智能兜底起点与瞄准方向，防止零向量传参打向世界原点
-	FVector EyeLoc = FVector::ZeroVector;
-	FRotator EyeRot = FRotator::ZeroRotator;
-	if (InstigatorActor)
+	UProjectileVisualConvergenceComponent* Comp = ProjectileActor->FindComponentByClass<UProjectileVisualConvergenceComponent>();
+	if (!Comp)
 	{
-		InstigatorActor->GetActorEyesViewPoint(EyeLoc, EyeRot);
-	}
-	if (TraceStart.IsNearlyZero(1.0f))
-	{
-		TraceStart = !EyeLoc.IsNearlyZero() ? EyeLoc : (InstigatorActor ? InstigatorActor->GetActorLocation() : FVector::ZeroVector);
-	}
-	if (AimDirection.IsNearlyZero(1.0e-3f))
-	{
-		AimDirection = InstigatorActor ? EyeRot.Vector() : FVector::ForwardVector;
-	}
-
-	const FVector Forward = AimDirection.GetSafeNormal();
-	const FVector RefUp = (FMath::Abs(Forward.Z) > 0.99f) ? FVector::RightVector : FVector::UpVector;
-	const FVector Right = FVector::CrossProduct(RefUp, Forward).GetSafeNormal();
-	const FVector Up = FVector::CrossProduct(Forward, Right).GetSafeNormal();
-
-	const float SafeRange = FMath::Max(50.0f, Range);
-	const float SafeSpreadDeg = FMath::Clamp(SpreadHalfAngleDeg, 0.0f, 45.0f);
-	const float SafePelletDmg = FMath::Max(0.0f, PelletDamage);
-	const float SafeWeakMult = FMath::Max(1.0f, WeakspotMultiplier);
-	const float SafeJitterDeg = FMath::Max(0.0f, JitterDegrees);
-
-	// 1. 解析发射者阵营（与 CFLF_SphereDamageHostiles 统一口径）
-	const FGameplayTag PlayerTag = FGameplayTag::RequestGameplayTag(FName("Team.Player"), false);
-	const FGameplayTag EnemyTag = FGameplayTag::RequestGameplayTag(FName("Team.Enemy"), false);
-	bool bInstigatorIsPlayer = false;
-	bool bInstigatorIsEnemy = false;
-	ShotgunTraceInternal::ResolveActorFaction(InstigatorActor, PlayerTag, EnemyTag, bInstigatorIsPlayer, bInstigatorIsEnemy);
-
-	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(DragonBreathShotgunTrace), false, InstigatorActor);
-	QueryParams.bReturnPhysicalMaterial = false;
-	if (InstigatorActor)
-	{
-		QueryParams.AddIgnoredActor(InstigatorActor);
-	}
-	if (IgnoreWeaponActor)
-	{
-		QueryParams.AddIgnoredActor(IgnoreWeaponActor);
-	}
-
-	struct FPelletOffset
-	{
-		float RingFrac;
-		float AngleDeg;
-	};
-	static constexpr FPelletOffset Pattern[9] = {
-		{ 0.0f,   0.0f },
-		{ 0.45f,  30.0f }, { 0.45f, 150.0f }, { 0.45f, 270.0f },
-		{ 1.0f,   0.0f },  { 1.0f,  72.0f },  { 1.0f,  144.0f }, { 1.0f, 216.0f }, { 1.0f, 288.0f }
-	};
-
-	struct FShotgunDamageAccum
-	{
-		float TotalDamage = 0.0f;
-		bool bHitWeakspot = false;
-	};
-	TMap<AActor*, FShotgunDamageAccum> DamageByActor;
-
-	for (const FPelletOffset& P : Pattern)
-	{
-		const float AngleRad = FMath::DegreesToRadians(P.AngleDeg);
-		const float RingDeg = P.RingFrac * SafeSpreadDeg;
-		const float OffXDeg = FMath::Cos(AngleRad) * RingDeg + FMath::FRandRange(-SafeJitterDeg, SafeJitterDeg);
-		const float OffYDeg = FMath::Sin(AngleRad) * RingDeg + FMath::FRandRange(-SafeJitterDeg, SafeJitterDeg);
-
-		const FVector PelletDir = (
-			Forward
-			+ Right * FMath::Tan(FMath::DegreesToRadians(OffXDeg))
-			+ Up * FMath::Tan(FMath::DegreesToRadians(OffYDeg))
-		).GetSafeNormal();
-
-		const FVector TraceEnd = TraceStart + PelletDir * SafeRange;
-		FHitResult Hit;
-		const bool bHit = World->LineTraceSingleByChannel(Hit, TraceStart, TraceEnd, ECC_Visibility, QueryParams);
-
-		FColor DebugColor = FColor::Orange;
-		if (bHit)
+		Comp = NewObject<UProjectileVisualConvergenceComponent>(ProjectileActor, TEXT("ProjectileVisualConvergence"));
+		if (!Comp)
 		{
-			OutHitLocations.Add(Hit.ImpactPoint);
-			OutHitNormals.Add(Hit.ImpactNormal);
-
-			AActor* HitActor = Hit.GetActor();
-			if (HitActor && HitActor != InstigatorActor && HitActor != IgnoreWeaponActor)
-			{
-				bool bTargetIsPlayer = false;
-				bool bTargetIsEnemy = false;
-				ShotgunTraceInternal::ResolveActorFaction(HitActor, PlayerTag, EnemyTag, bTargetIsPlayer, bTargetIsEnemy);
-
-				const bool bIsHostile = (bInstigatorIsPlayer && bTargetIsEnemy) || (bInstigatorIsEnemy && bTargetIsPlayer);
-				if (bIsHostile)
-				{
-					const bool bCompWeak = Hit.GetComponent() && Hit.GetComponent()->ComponentHasTag(FName("Weakspot"));
-					const FString BoneStr = Hit.BoneName.ToString();
-					const bool bBoneWeak = BoneStr.Contains(TEXT("head"), ESearchCase::IgnoreCase)
-						|| BoneStr.Contains(TEXT("weak"), ESearchCase::IgnoreCase);
-					const bool bIsWeak = bCompWeak || bBoneWeak;
-
-					FShotgunDamageAccum& Accum = DamageByActor.FindOrAdd(HitActor);
-					Accum.TotalDamage += bIsWeak ? (SafePelletDmg * SafeWeakMult) : SafePelletDmg;
-					Accum.bHitWeakspot |= bIsWeak;
-
-					DebugColor = bIsWeak ? FColor::Yellow : FColor::Red;
-				}
-			}
+			return;
 		}
-
-		if (bDrawDebug)
-		{
-			const FVector LineEnd = bHit ? Hit.ImpactPoint : TraceEnd;
-			DrawDebugLine(World, TraceStart, LineEnd, DebugColor, false, 0.35f, 0, 1.0f);
-		}
+		ProjectileActor->AddInstanceComponent(Comp);
+		Comp->RegisterComponent();
 	}
 
-	const FGameplayTag WeakspotTag = FGameplayTag::RequestGameplayTag(FName("Event.Hit.Weakspot"), false);
-	int32 DamagedCount = 0;
-
-	for (const TPair<AActor*, FShotgunDamageAccum>& Pair : DamageByActor)
-	{
-		if (!IsValid(Pair.Key) || Pair.Value.TotalDamage <= 0.0f)
-		{
-			continue;
-		}
-		const FGameplayTag EventTag = (Pair.Value.bHitWeakspot && WeakspotTag.IsValid()) ? WeakspotTag : FGameplayTag();
-		if (CFLF_ApplyDamageToTarget(Pair.Key, Pair.Value.TotalDamage, InstigatorActor, nullptr, EventTag))
-		{
-			++DamagedCount;
-			bOutHitAnyWeakspot |= Pair.Value.bHitWeakspot;
-		}
-	}
-
-	return DamagedCount;
+	Comp->InitConvergence(MuzzleWorldLocation, ConvergeDuration);
 }
 
 // ----------------------------------------------------------------------------

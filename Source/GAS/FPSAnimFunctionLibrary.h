@@ -229,26 +229,29 @@ public:
 	);
 
 	/**
-	 * 龙息霰弹 9 丸固定环形散射射线（1中心 + 3内圈 + 5外圈，带微随机抖动）
-	 * 自动过滤友军、按命中敌对 Actor 聚合总伤害后单次调用 CFLF_ApplyDamageToTarget，
-	 * 避免同帧重复触发 9 次 GE 与 HitMarker，并输出全部落点坐标、法线及弱点标记。
+	 * 解算玩家逻辑开火起点、摄像机逻辑方向与枪口世界坐标（根治中近距右下视差 + 40cm 短扫掠防穿墙）
 	 */
-	UFUNCTION(BlueprintCallable, Category = "FPS|Combat", meta = (WorldContext = "WorldContextObject", DisplayName = "CFLF_FireShotgunPatternTraces", Keywords = "Shotgun DragonBreath Pellet Pattern Trace Spread Damage CFLF", Range = "2200.0", SpreadHalfAngleDeg = "6.5", PelletDamage = "14.0", WeakspotMultiplier = "1.5", JitterDegrees = "1.5", bDrawDebug = "false"))
-	static int32 CFLF_FireShotgunPatternTraces(
-		const UObject* WorldContextObject,
-		AActor* InstigatorActor,
-		AActor* IgnoreWeaponActor,
-		FVector TraceStart,
-		FVector AimDirection,
-		float Range,
-		float SpreadHalfAngleDeg,
-		float PelletDamage,
-		float WeakspotMultiplier,
-		float JitterDegrees,
-		bool bDrawDebug,
-		TArray<FVector>& OutHitLocations,
-		TArray<FVector>& OutHitNormals,
-		bool& bOutHitAnyWeakspot
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat", meta = (DisplayName = "CFLF_ResolvePlayerFireAimSolution", Keywords = "Aim Fire Logical Origin Muzzle Parallax AntiWall CFLF", MuzzleSocketName = "muzzlePoint", ForwardOffsetCm = "40.0", WallBackoffCm = "5.0", SweepRadiusCm = "6.0"))
+	static void CFLF_ResolvePlayerFireAimSolution(
+		AActor* PlayerActor,
+		USceneComponent* WeaponMesh,
+		FName MuzzleSocketName,
+		float ForwardOffsetCm,
+		float WallBackoffCm,
+		float SweepRadiusCm,
+		FVector& OutLogicalOrigin,
+		FVector& OutLogicalDir,
+		FVector& OutMuzzleLocation
+	);
+
+	/**
+	 * 为弹丸挂接/触发枪口 80ms 视觉收敛组件（不改变碰撞体逻辑轨迹）
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat", meta = (DisplayName = "CFLF_InitProjectileVisualConvergence", Keywords = "Projectile Visual Convergence Muzzle Offset Parallax CFLF", ConvergeDuration = "0.08"))
+	static void CFLF_InitProjectileVisualConvergence(
+		AActor* ProjectileActor,
+		FVector MuzzleWorldLocation,
+		float ConvergeDuration = 0.08f
 	);
 
 	/**
@@ -574,5 +577,17 @@ public:
 		float LightLifeTimeSec,
 		float VFXScale
 	);
+
+	/**
+	 * 重载关卡前的安全清理：恢复时间膨胀 1.0、销毁全部瞬态光束/点光源、停止震屏与托管循环音
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GAS|Loop", meta = (WorldContext = "WorldContextObject", DisplayName = "CFLF_PrepareSafeLevelRestart", Keywords = "Restart Level Cleanup Crash Safe Transient Loop CFLF"))
+	static void CFLF_PrepareSafeLevelRestart(const UObject* WorldContextObject);
+
+	/**
+	 * 零卸载原地复活玩家（PIE 零崩溃秒开）：清死亡状态与 State.Dead、回满血与冲刺、停震屏并传送回 PlayerStart
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GAS|Loop", meta = (DisplayName = "CFLF_SoftRespawnPlayer", Keywords = "Respawn Player Soft Reset No Reload Zero Crash CFLF"))
+	static bool CFLF_SoftRespawnPlayer(AActor* PlayerActor);
 #pragma endregion
 };

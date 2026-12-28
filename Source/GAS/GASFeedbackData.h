@@ -51,7 +51,14 @@ enum class EGASFeedbackEvent : uint8
 	DroneHoverLoop		UMETA(DisplayName = "Drone Hover Loop (3D 无人机悬停循环)"),
 	DroneFlyby			UMETA(DisplayName = "Drone Flyby / Dive Whoosh (3D 掠过/俯冲)"),
 	DroneFire			UMETA(DisplayName = "Drone Fire (3D 无人机点射)"),
-	DroneDeathExplode	UMETA(DisplayName = "Drone Death Explode (3D 无人机爆机)")
+	DroneDeathExplode	UMETA(DisplayName = "Drone Death Explode (3D 无人机爆机)"),
+	WeaponFire_ShotgunAlt	UMETA(DisplayName = "Weapon Fire Shotgun Alt / Grenade (2D 霰弹副模式榴弹)"),
+	GrenadeExplosion	UMETA(DisplayName = "Grenade Explosion (3D 榴弹爆炸)"),
+	SniperLockWarning	UMETA(DisplayName = "Sniper Scope Glint Lock Warning (3D/高危 狙击锁定警报)"),
+	SniperFire			UMETA(DisplayName = "Sniper Supersonic Fire (3D 狙击破空击发)"),
+	DroneServoPulse		UMETA(DisplayName = "Drone Servo Pulse (3D 急变向姿态伺服脉冲)"),
+	BotAutoFire			UMETA(DisplayName = "Bot Auto Fire (3D 敌怪全自动点射)"),
+	SpiderLeapAlarm		UMETA(DisplayName = "Spider Leap Alarm (3D 蜘蛛高抛自爆警报)")
 };
 
 /**

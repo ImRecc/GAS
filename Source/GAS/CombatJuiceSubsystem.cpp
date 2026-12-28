@@ -3,6 +3,7 @@
 #include "CombatJuiceSubsystem.h"
 
 #include "Components/MeshComponent.h"
+#include "Components/PointLightComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/World.h"
 #include "GASAudioSubsystem.h"
@@ -32,21 +33,45 @@ bool UCombatJuiceSubsystem::ShouldCreateSubsystem(UObject* Outer) const
 
 void UCombatJuiceSubsystem::Deinitialize()
 {
+	ResetAllTransientEffects();
+	Super::Deinitialize();
+}
+
+void UCombatJuiceSubsystem::ResetAllTransientEffects()
+{
 	TimeDilationLayers.Empty();
 	ActiveCPDAnims.Empty();
 	for (FTransientBeamAnim& Beam : ActiveTransientBeams)
 	{
 		if (UStaticMeshComponent* Comp = Beam.MeshComp.Get())
 		{
-			Comp->DestroyComponent();
+			if (IsValid(Comp))
+			{
+				Comp->DestroyComponent();
+			}
 		}
 	}
 	ActiveTransientBeams.Empty();
+
+	for (FTransientLightAnim& Light : ActiveTransientLights)
+	{
+		if (UPointLightComponent* Comp = Light.LightComp.Get())
+		{
+			if (IsValid(Comp))
+			{
+				Comp->DestroyComponent();
+			}
+		}
+	}
+	ActiveTransientLights.Empty();
+
 	if (UWorld* World = GetWorld())
 	{
-		UGameplayStatics::SetGlobalTimeDilation(World, 1.0f);
+		if (!World->bIsTearingDown && World->GetWorldSettings())
+		{
+			UGameplayStatics::SetGlobalTimeDilation(World, 1.0f);
+		}
 	}
-	Super::Deinitialize();
 }
 
 TStatId UCombatJuiceSubsystem::GetStatId() const
@@ -73,8 +98,8 @@ void UCombatJuiceSubsystem::Tick(float DeltaTime)
 		ApplyResolvedTimeDilation();
 	}
 
-	// 2. 推进零 MID CPD 动画（HitFlash / DeathDissolve）与瞬态弹道淡出
-	if (ActiveCPDAnims.Num() == 0 && ActiveTransientBeams.Num() == 0)
+	// 2. 推进零 MID CPD 动画（HitFlash / DeathDissolve）、瞬态弹道与瞬态点光源
+	if (ActiveCPDAnims.Num() == 0 && ActiveTransientBeams.Num() == 0 && ActiveTransientLights.Num() == 0)
 	{
 		return;
 	}
@@ -122,6 +147,24 @@ void UCombatJuiceSubsystem::Tick(float DeltaTime)
 		{
 			Comp->DestroyComponent();
 			ActiveTransientBeams.RemoveAtSwap(i);
+		}
+	}
+
+	for (int32 i = ActiveTransientLights.Num() - 1; i >= 0; --i)
+	{
+		FTransientLightAnim& Light = ActiveTransientLights[i];
+		UPointLightComponent* Comp = Light.LightComp.Get();
+		if (!IsValid(Comp))
+		{
+			ActiveTransientLights.RemoveAtSwap(i);
+			continue;
+		}
+
+		Light.ElapsedSec += UnscaledDt;
+		if (Light.ElapsedSec >= FMath::Max(0.015f, Light.DurationSec))
+		{
+			Comp->DestroyComponent();
+			ActiveTransientLights.RemoveAtSwap(i);
 		}
 	}
 }
@@ -310,6 +353,20 @@ void UCombatJuiceSubsystem::RegisterTransientBeam(UStaticMeshComponent* BeamComp
 	Anim.StartEmissive = StartEmissive;
 	Anim.bFadeOut = bFadeOut;
 	ActiveTransientBeams.Add(Anim);
+}
+
+void UCombatJuiceSubsystem::RegisterTransientLight(UPointLightComponent* LightComp, float DurationSec)
+{
+	if (!IsValid(LightComp))
+	{
+		return;
+	}
+
+	FTransientLightAnim Anim;
+	Anim.LightComp = LightComp;
+	Anim.ElapsedSec = 0.0f;
+	Anim.DurationSec = FMath::Max(0.015f, DurationSec);
+	ActiveTransientLights.Add(Anim);
 }
 
 void UCombatJuiceSubsystem::ApplyBotColorTheme(AActor* TargetActor, FLinearColor ArmorTint, float TintStrength, FLinearColor AccentEmissive)

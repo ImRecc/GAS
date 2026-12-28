@@ -3,6 +3,7 @@
 #include "GA_Bot_KamikazeExplode.h"
 
 #include "AIController.h"
+#include "Camera/CameraShakeBase.h"
 #include "Components/MeshComponent.h"
 #include "DoomBaseCharacter.h"
 #include "CombatJuiceSubsystem.h"
@@ -11,6 +12,7 @@
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GASAudioSubsystem.h"
+#include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraSystem.h"
@@ -233,7 +235,7 @@ void UGA_Bot_KamikazeExplode::ActivateAbility(
 		}
 		else
 		{
-			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::EnemyRoar, Avatar->GetActorLocation(), Avatar, 1.0f, 1.15f);
+			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::SpiderLeapAlarm, Avatar->GetActorLocation(), Avatar, 1.10f, FMath::FRandRange(0.96f, 1.06f));
 		}
 	}
 
@@ -278,6 +280,8 @@ void UGA_Bot_KamikazeExplode::OnWarningFinished()
 		LockedTarget = Target;
 	}
 
+	ActiveMaxAttackSeconds = FMath::Max(0.1f, MaxAttackSeconds);
+
 	if (ACharacter* Char = Cast<ACharacter>(Avatar))
 	{
 		const FVector AvatarLoc = Avatar->GetActorLocation();
@@ -301,6 +305,60 @@ void UGA_Bot_KamikazeExplode::OnWarningFinished()
 			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
 			{
 				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneFlyby, AvatarLoc, Avatar, 1.15f, 1.10f);
+			}
+		}
+		else if (bUseBallisticLeap)
+		{
+			const float Dist2D = FVector::Dist2D(AvatarLoc, TargetLoc);
+			if (Dist2D >= BallisticPointBlankDistCm)
+			{
+				const float T = FMath::Max(0.30f, BallisticFlightTimeSeconds);
+				float GravityMag = 980.0f;
+				if (const UCharacterMovementComponent* CMC = Char->GetCharacterMovement())
+				{
+					GravityMag = FMath::Max(200.0f, -CMC->GetGravityZ());
+				}
+
+				FVector LeadOffset = FVector::ZeroVector;
+				if (IsValid(Target))
+				{
+					const FVector TVel = Target->GetVelocity();
+					LeadOffset = FVector(TVel.X, TVel.Y, 0.0f) * (T * FMath::Clamp(BallisticLeadFactor, 0.0f, 1.0f));
+					LeadOffset = LeadOffset.GetClampedToMaxSize(180.0f);
+				}
+
+				const FVector Dest = TargetLoc + LeadOffset;
+				const FVector DeltaXY(Dest.X - AvatarLoc.X, Dest.Y - AvatarLoc.Y, 0.0f);
+				const FVector VelXY = (DeltaXY / T).GetClampedToMaxSize(BallisticMaxHorizSpeed);
+				const float Vz = FMath::Clamp(((Dest.Z - AvatarLoc.Z) + 0.5f * GravityMag * T * T) / T, 260.0f, 920.0f);
+				const FVector LaunchVel(VelXY.X, VelXY.Y, Vz);
+
+				if (!DeltaXY.IsNearlyZero(1.0f))
+				{
+					Avatar->SetActorRotation(FRotator(0.0f, DeltaXY.Rotation().Yaw, 0.0f));
+				}
+
+				if (ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Char))
+				{
+					DoomChar->ExecuteBallisticArcLaunch(LaunchVel, T);
+				}
+				else
+				{
+					Char->LaunchCharacter(LaunchVel, true, true);
+				}
+				ActiveMaxAttackSeconds = T + 0.25f;
+			}
+			else
+			{
+				FVector Dir2D(TargetLoc.X - AvatarLoc.X, TargetLoc.Y - AvatarLoc.Y, 0.0f);
+				Dir2D = Dir2D.GetSafeNormal2D();
+				if (Dir2D.IsNearlyZero())
+				{
+					Dir2D = Avatar->GetActorForwardVector().GetSafeNormal2D();
+				}
+				Avatar->SetActorRotation(FRotator(0.0f, Dir2D.Rotation().Yaw, 0.0f));
+				Char->LaunchCharacter(Dir2D * GroundLungeSpeed + FVector(0.0f, 0.0f, GroundLungeZ), true, true);
+				ActiveMaxAttackSeconds = 0.45f;
 			}
 		}
 		else
@@ -406,7 +464,20 @@ void UGA_Bot_KamikazeExplode::TickDiveAndProximity()
 		}
 	}
 
-	bool bShouldExplode = (AttackElapsedSeconds >= FMath::Max(0.1f, MaxAttackSeconds));
+	bool bShouldExplode = (AttackElapsedSeconds >= FMath::Max(0.1f, ActiveMaxAttackSeconds));
+	if (!bShouldExplode && !bIs3DDive && bUseBallisticLeap && AttackElapsedSeconds >= 0.22f)
+	{
+		if (const ACharacter* Char = Cast<ACharacter>(Avatar))
+		{
+			if (const UCharacterMovementComponent* CMC = Char->GetCharacterMovement())
+			{
+				if (!CMC->IsFalling())
+				{
+					bShouldExplode = true;
+				}
+			}
+		}
+	}
 	if (!bShouldExplode && IsValid(Target))
 	{
 		const float Dist3D = FVector::Dist(AvatarLoc, Target->GetActorLocation() + FVector(0.0f, 0.0f, 35.0f));
@@ -452,7 +523,45 @@ void UGA_Bot_KamikazeExplode::DetonateAndSelfDestruct()
 		}
 		if (VFX)
 		{
-			UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, VFX, Center, FRotator::ZeroRotator);
+			UNiagaraFunctionLibrary::SpawnSystemAtLocation(
+				World,
+				VFX,
+				Center,
+				FRotator::ZeroRotator,
+				ExplosionVFXScale,
+				true,
+				true,
+				ENCPoolMethod::AutoRelease,
+				true
+			);
+		}
+
+		UFPSAnimFunctionLibrary::CFLF_SpawnImpactFlash(
+			Avatar,
+			Center,
+			FVector::UpVector,
+			ImpactFlashColor,
+			ImpactFlashIntensity,
+			ImpactFlashRadius,
+			ImpactFlashLifeTime
+		);
+
+		TSubclassOf<UCameraShakeBase> ShakeClass = ExplosionCameraShakeClass;
+		if (!ShakeClass)
+		{
+			ShakeClass = LoadClass<UCameraShakeBase>(nullptr, TEXT("/Game/Core/Feedback/cameraShake/CS_Explosion.CS_Explosion_C"));
+		}
+		if (ShakeClass)
+		{
+			UGameplayStatics::PlayWorldCameraShake(
+				World,
+				ShakeClass,
+				Center,
+				CameraShakeInnerRadius,
+				CameraShakeOuterRadius,
+				CameraShakeFalloff,
+				false
+			);
 		}
 
 		// 主动自爆：Instigator 传 Avatar（Team.Enemy），按阵营互斥只伤害玩家，避免自爆虫顺便清光己方怪群
@@ -490,6 +599,11 @@ void UGA_Bot_KamikazeExplode::EndAbility(
 		World->GetTimerManager().ClearTimer(WarningVisualTimerHandle);
 		World->GetTimerManager().ClearTimer(WarningTimerHandle);
 		World->GetTimerManager().ClearTimer(AttackTickTimerHandle);
+	}
+
+	if (ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar))
+	{
+		DoomChar->RestoreBallisticMovementParams();
 	}
 
 	RestoreWarningVisuals(Avatar);

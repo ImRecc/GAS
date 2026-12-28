@@ -41,6 +41,14 @@ public:
 	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Token Pool", meta = (ClampMin = "1", UIMin = "1"))
 	int32 MaxRangedTokens = 3;
 
+	/** 虫群飞扑/高抛自爆令牌总上限（独立于近战池，避免小蜘蛛堵死普通近战兵） */
+	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Token Pool", meta = (ClampMin = "1", UIMin = "1"))
+	int32 MaxSwarmLeapTokens = 3;
+
+	/** 两次 SwarmLeap 令牌发放之间的错峰间隔（秒），防止多只蜘蛛同帧齐跳 */
+	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Token Pool", meta = (ClampMin = "0.0", UIMin = "0.0"))
+	float SwarmLeapStaggerSeconds = 0.30f;
+
 	/** 是否启用令牌持有防死锁超时自动回收（防止怪异常卡住霸占令牌导致全场怪发呆） */
 	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Timeout & Deadlock")
 	bool bEnableTokenTimeout = true;
@@ -74,6 +82,21 @@ struct FEnemyTokenRecord
 
 	UPROPERTY()
 	float AcquireTimeSeconds = 0.0f;
+};
+
+USTRUCT()
+struct FDroneOverheadSlotRecord
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	TWeakObjectPtr<AActor> DroneActor;
+
+	UPROPERTY()
+	int32 SectorIndex = INDEX_NONE;
+
+	UPROPERTY()
+	float AssignTimeSec = 0.0f;
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnEnemyTokenRevoked, AActor*, RevokedEnemy);
@@ -163,6 +186,35 @@ public:
 	int32 GetMaxRangedTokens() const { return MaxRangedTokens; }
 
 	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Config")
+	void SetMaxSwarmLeapTokens(int32 NewMax);
+
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Config")
+	int32 GetMaxSwarmLeapTokens() const { return MaxSwarmLeapTokens; }
+
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Config")
+	void SetSwarmLeapStaggerSeconds(float NewSeconds);
+
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Config")
+	float GetSwarmLeapStaggerSeconds() const { return SwarmLeapStaggerSeconds; }
+
+	/**
+	 * 为无人机分配 8 扇区头顶战术方位槽（优先视野前侧/侧翼、防扎堆、带 LOS 校验）
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|DroneSlots")
+	bool RequestDroneOverheadSlot(
+		AActor* DroneActor,
+		AActor* TargetActor,
+		float MinRadius,
+		float MaxRadius,
+		float MinHeightAboveTarget,
+		float MaxHeightAboveTarget,
+		FVector& OutSlotWorldLocation
+	);
+
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|DroneSlots")
+	void ReleaseDroneOverheadSlot(AActor* DroneActor);
+
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Config")
 	void SetTokenTimeoutEnabled(bool bEnabled);
 
 	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Config")
@@ -203,9 +255,16 @@ private:
 	/** 记录每只 Bot 上一次触发低频 EQS 战术查询的世界时间戳（使用弱指针自动防死怪泄漏） */
 	TMap<TWeakObjectPtr<AActor>, float> EQSLastQueryTimeMap;
 
+	/** 无人机 8 扇区头顶方位槽占用表 */
+	UPROPERTY()
+	TArray<FDroneOverheadSlotRecord> ActiveDroneSlots;
+
 	// 运行时配置缓存（初始化时从 UEnemyCombatSettings 读取）
 	int32 MaxMeleeTokens = 2;
 	int32 MaxRangedTokens = 3;
+	int32 MaxSwarmLeapTokens = 3;
+	float SwarmLeapStaggerSeconds = 0.30f;
+	double LastSwarmLeapGrantTime = -10.0;
 	bool bEnableTokenTimeout = true;
 	float TokenTimeoutDuration = 6.0f;
 	EEnemyPreemptionStrategy PreemptionStrategy = EEnemyPreemptionStrategy::LongestHeld;

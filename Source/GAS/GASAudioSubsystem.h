@@ -379,6 +379,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "GAS Audio|Feedback")
 	void TriggerMusicDuck(float HoldSeconds = 0.18f, float DuckMultiplier = -1.0f);
 
+	/** 高危预警（狙击大灯泡 / 自爆无人机逼近）临时压低配乐及非威胁玩家枪声/脚步，确保警告穿透混音 */
+	UFUNCTION(BlueprintCallable, Category = "GAS Audio|Feedback")
+	void TriggerThreatPriorityDuck(float HoldSeconds = 0.85f, float MusicDuckMult = 0.35f, float PlayerSFXVolumeScale = 0.55f);
+
 	/** 获取并缓存 DefaultFeedbackLibrary 资产 */
 	UFUNCTION(BlueprintPure, Category = "GAS Audio|Feedback")
 	UGASFeedbackLibraryData* GetFeedbackLibrary() const;
@@ -426,6 +430,13 @@ public:
 		float VolumeMultiplier = 1.0f,
 		float VolumeFadeSeconds = 0.06f);
 
+	/** 动态调节活跃托管循环的低通截止频率（Hz；>=19500 关闭滤波） */
+	UFUNCTION(BlueprintCallable, Category = "GAS Audio|Feedback|Loop")
+	bool SetManagedLoopLowPassFilter(
+		AActor* OwnerActor,
+		FName LoopKey,
+		float CutoffHz = 20000.0f);
+
 private:
 	UFUNCTION()
 	void HandleLoopOwnerDestroyed(AActor* DestroyedActor);
@@ -436,6 +447,7 @@ private:
 	void FadeOutAndRetireMusicComp(UAudioComponent* Comp, float FadeOutSeconds);
 	void DestroyAudioComponentImmediate(UAudioComponent* Comp);
 	void HandleMusicDuckRelease();
+	void HandleThreatDuckRelease();
 	bool DetectSurfaceBelowActor(const AActor* Actor, FHitResult& OutHit, EPhysicalSurface& OutSurface) const;
 	USoundBase* SelectVariationNonRepeating(EGASFeedbackEvent EventType, EPhysicalSurface SurfaceType, const FGASFeedbackEntry& Entry);
 	void LogMissingFeedbackStub(EGASFeedbackEvent EventType, EPhysicalSurface SurfaceType, const FString& PendingHint) const;
@@ -454,8 +466,11 @@ private:
 	mutable TWeakObjectPtr<UGASFeedbackLibraryData> CachedFeedbackLibrary;
 	TMap<uint32, int32> LastPlayedVariantMap;
 	FTimerHandle MusicDuckReleaseTimerHandle;
+	FTimerHandle ThreatDuckReleaseTimerHandle;
 	bool bIsMusicDucked = false;
 	float CurrentDuckMultiplier = 1.0f;
+	bool bIsThreatDuckActive = false;
+	float ActiveThreatPlayerSFXScale = 1.0f;
 
 	EGASMusicState CurrentMusicState = EGASMusicState::Stopped;
 	FName CurrentTrackId = NAME_None;

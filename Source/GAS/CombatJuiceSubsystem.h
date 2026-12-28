@@ -68,6 +68,13 @@ public:
 	/** 注册瞬态动能弹道圆柱网格，按未缩放真实时间渐变淡出并自动销毁 */
 	void RegisterTransientBeam(class UStaticMeshComponent* BeamComp, float DurationSec, float StartEmissive, bool bFadeOut);
 
+	/** 注册瞬态枪口/命中点光源，纳入 WorldSubsystem 生命周期托管并在 Deinitialize 时强制销毁 */
+	void RegisterTransientLight(class UPointLightComponent* LightComp, float DurationSec);
+
+	/** 重置所有时间膨胀层并立即销毁当前活跃的瞬态光束与点光源（供安全重启关卡前调用） */
+	UFUNCTION(BlueprintCallable, Category = "GAS|Juice|Time")
+	void ResetAllTransientEffects();
+
 	/** 零 MID 实时写入角色盔甲染色与强调自发光（CPD[3..9]，支持编辑器预览与运行时动态换色） */
 	UFUNCTION(BlueprintCallable, Category = "GAS|Juice|Visual")
 	static void ApplyBotColorTheme(AActor* TargetActor, FLinearColor ArmorTint, float TintStrength, FLinearColor AccentEmissive);
@@ -103,6 +110,13 @@ private:
 		bool bFadeOut = true;
 	};
 
+	struct FTransientLightAnim
+	{
+		TWeakObjectPtr<class UPointLightComponent> LightComp;
+		float ElapsedSec = 0.0f;
+		float DurationSec = 0.05f;
+	};
+
 	void ApplyResolvedTimeDilation();
 	static void WriteActorCPD(AActor* TargetActor, int32 ChannelIndex, float Value);
 	void UpsertCPDAnimation(AActor* TargetActor, int32 ChannelIndex, float DurationSec, float StartValue, float EndValue);
@@ -110,5 +124,6 @@ private:
 	TMap<FName, FTimeDilationLayer> TimeDilationLayers;
 	TArray<FCPDAnimation> ActiveCPDAnims;
 	TArray<FTransientBeamAnim> ActiveTransientBeams;
+	TArray<FTransientLightAnim> ActiveTransientLights;
 	double LastHitstopRealTime = -10.0;
 };

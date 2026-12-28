@@ -15,6 +15,7 @@ class UAnimSequence;
 class UAnimSequenceBase;
 class UBlendSpace;
 class UIKRetargeter;
+class UMaterialBillboardComponent;
 class UMaterialInterface;
 class USkeletalMesh;
 class USkeletalMeshComponent;
@@ -402,21 +403,48 @@ public:
 	UFUNCTION(BlueprintPure, Category = "EnemyRig")
 	bool GetStandardSocketTransform(FName SocketName, FTransform& OutTransform) const;
 
+	// --- BF4 狙击镜面反光（Scope Glint）Billboard 预警 ---
+	UFUNCTION(BlueprintCallable, Category = "EnemyRig|SniperGlint")
+	void StartSniperGlint(float InitialSizeCm = 24.0f, float MaxSizeCm = 72.0f, float RampDurationSec = 0.75f);
+
+	UFUNCTION(BlueprintCallable, Category = "EnemyRig|SniperGlint")
+	void TriggerSniperGlintFlash(float FlashSizeCm = 115.0f, bool bPlayLockAudio = true);
+
+	UFUNCTION(BlueprintCallable, Category = "EnemyRig|SniperGlint")
+	void StopSniperGlint();
+
+	UFUNCTION(BlueprintPure, Category = "EnemyRig|SniperGlint")
+	bool IsSniperGlintActive() const { return bSniperGlintActive; }
+
 protected:
 	virtual void OnRegister() override;
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 private:
 	void SetupDriverMeshIfNeeded();
 	void ConfigureTrack1VisualMesh();
 	void AttachWeakspotColliderIfNeeded();
 	bool FindFirstExistingSocketName(const USkeletalMeshComponent* VisualMesh, const TArray<FName>& Candidates, FName& OutSocket) const;
+	void EnsureSniperGlintComponent();
+	void SetSniperGlintBillboardSize(float SizeCm);
+	void TickSniperGlint();
 
 	UPROPERTY(Transient)
 	TObjectPtr<USkeletalMeshComponent> DriverMeshComp = nullptr;
 
 	UPROPERTY(Transient)
 	TObjectPtr<USphereComponent> WeakspotSphereComp = nullptr;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialBillboardComponent> SniperGlintComp = nullptr;
+
+	bool bSniperGlintActive = false;
+	float GlintInitialSizeCm = 24.0f;
+	float GlintMaxSizeCm = 72.0f;
+	float GlintRampDurationSec = 0.75f;
+	float GlintElapsedSec = 0.0f;
+	FTimerHandle GlintTickTimerHandle;
 
 	double LastLightHitReactWorldTime = -10.0;
 };

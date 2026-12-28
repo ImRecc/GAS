@@ -309,6 +309,12 @@ bool UBotEQSBlueprintLibrary::CFLF_RunBotTacticalEQS(
 		}
 	}
 
+	// 1b. 无人机彻底摆脱地面 EQS_Bot_Flank：直接分配 8 扇区头顶 3D 方位槽
+	if (UDroneFlightComponent* FlightComp = BotPawn->FindComponentByClass<UDroneFlightComponent>())
+	{
+		return FlightComp->RequestNewOverheadSlot(AIController->GetFocusActor());
+	}
+
 	// 2. 发起异步 EQS 查询（带主/副回退与防开火中途打断保护）
 	BotEQSInternal::DispatchAsyncEQS(
 		AIController,

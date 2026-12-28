@@ -18,7 +18,8 @@ enum class EEnemyTokenType : uint8
 {
 	None = 0    UMETA(DisplayName = "无限制 / None"),
 	Melee = 1   UMETA(DisplayName = "近战扑杀令牌 / Melee"),
-	Ranged = 2  UMETA(DisplayName = "远程弹幕令牌 / Ranged")
+	Ranged = 2  UMETA(DisplayName = "远程弹幕令牌 / Ranged"),
+	SwarmLeap = 3 UMETA(DisplayName = "虫群飞扑令牌 / SwarmLeap")
 };
 
 /**
