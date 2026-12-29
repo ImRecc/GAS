@@ -36,6 +36,21 @@ enum class EEnemyMoveStyle : uint8
 };
 
 /**
+ * 敌人战术意图枚举（供 C++ Utility AI 决策与 StateTree / STT 执行桥接）
+ */
+UENUM(BlueprintType)
+enum class EEnemyTacticalIntent : uint8
+{
+	Attack = 0            UMETA(DisplayName = "进攻 / Attack"),
+	PositionFlank = 1     UMETA(DisplayName = "机动侧翼/抢高台 / PositionFlank"),
+	DeployStance = 2      UMETA(DisplayName = "架设重炮 / DeployStance"),
+	UndeployStance = 3    UMETA(DisplayName = "撤架机动 / UndeployStance"),
+	SniperKiteRetreat = 4 UMETA(DisplayName = "狙击手风筝后撤 / SniperKiteRetreat"),
+	SniperPanicFire = 5   UMETA(DisplayName = "狙击手贴脸腰射 / SniperPanicFire"),
+	NoTokenGuard = 6      UMETA(DisplayName = "无令牌警戒横移 / NoTokenGuard")
+};
+
+/**
  * 怪物单招式决策判定规则
  * @Purpose 定义招式的施放门槛（几何位置、血量阶段、冷却、ASC标签状态）与加权抽签权重
  */

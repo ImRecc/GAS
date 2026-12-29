@@ -10,16 +10,18 @@
 class ACharacter;
 class UBoxComponent;
 class UGameplayAbility;
+class UNavArea;
+class UNiagaraSystem;
 
 /**
  * 可视化智能跳跃/翻越导航桥 (ADoomSmartNavLink)
  *
- * 特点：
- * 1. 继承自 ANavLinkProxy，在编辑器视口按 P 即可直观看到起始点、终点与连接弧线；
- * 2. 支持拖拽 LinkStartRelative / LinkEndRelative 3D 菱形手柄，随时手动微调/删除某条跳点；
- * 3. 运行时 AI 走到端点自动分流：
- *    - 矮障（50~MaxVaultHeightCm）：优先复用触发玩家的 GA_vault 技能翻越；
- *    - 高差/断口/兜底：调用 CFLF_LaunchCharacterArcToLocation 无空中摩擦抛物线精准跃迁，落地恢复寻路。
+ * Stage 3 升级特性：
+ * 1. 支持按单向 JumpUp / DropDown 与双向 GapLeap 分别挂载 UNavArea 代价区域；
+ * 2. 触发起跳时切换至 UNavArea_LinkCooldown（Cost=2200）并向 650cm 内队友广播重算路径，
+ *    自动分流包抄且保证独木桥不断路；
+ * 3. 起跳前先切换 1.6g 重力再闭式求解抛物线弧线，挂起 State.Enemy.TraversingLink（禁空开火 + 暂停蜘蛛微跳），
+ *    并附带轻量池化尘环 VFX 与按物理材质分流的起跳/落地音效。
  */
 UCLASS(Blueprintable, ClassGroup = (AI))
 class GAS_API ADoomSmartNavLink : public ANavLinkProxy
@@ -37,9 +39,29 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link", meta = (MakeEditWidget = true))
 	FVector LinkEndRelative = FVector(110.0f, 0.0f, 195.0f);
 
-	/** 允许通过方向（BothWays = 双向爬跳；LeftToRight = 仅从起点单向跳下到终点） */
+	/** 允许通过方向（BothWays = 双向爬跳；LeftToRight = 仅从起点单向前往终点） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link")
 	TEnumAsByte<ENavLinkDirection::Type> LinkDirection = ENavLinkDirection::BothWays;
+
+	/** 该链路启用时的寻路代价区域（默认 UNavArea_JumpUp） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Cost & Cooldown")
+	TSubclassOf<UNavArea> LinkEnabledAreaClass = nullptr;
+
+	/** 链路占用冷却期间切换的高代价区域（默认 UNavArea_LinkCooldown = 2200，分流且不断路） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Cost & Cooldown")
+	TSubclassOf<UNavArea> LinkCooldownAreaClass = nullptr;
+
+	/** 是否启用链路占用冷却与周边重算广播 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Cost & Cooldown")
+	bool bEnableOccupancyCooldown = true;
+
+	/** 链路占用冷却时长（秒） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Cost & Cooldown", meta = (ClampMin = "0.0", EditCondition = "bEnableOccupancyCooldown"))
+	float OccupancyCooldownSeconds = 2.0f;
+
+	/** 进入冷却时向周围 Bot 广播重算路径的半径（cm） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Cost & Cooldown", meta = (ClampMin = "0.0", EditCondition = "bEnableOccupancyCooldown"))
+	float CooldownBroadcastRadiusCm = 650.0f;
 
 	/** 遇到矮掩体/矮台时是否优先复用 GA_vault 翻越技能 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Vault Reuse")
@@ -57,15 +79,37 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Ballistic", meta = (ClampMin = "40.0", UIMin = "60.0"))
 	float MinArcClearanceCm = 125.0f;
 
-	/** 允许的最大抛物线合速度（cm/s） */
+	/** 上跳 / 跨断口时的临时重力倍率（压出干脆有力的 60°–68° 弧线） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Ballistic", meta = (ClampMin = "0.5", ClampMax = "3.5"))
+	float LeapGravityScale = 1.6f;
+
+	/** 下跃时的临时重力倍率 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Ballistic", meta = (ClampMin = "0.5", ClampMax = "3.5"))
+	float DropGravityScale = 1.25f;
+
+	/** 允许的最大抛物线合速度（cm/s，1.6g 上跳 380cm 高台需留足裕量） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Ballistic", meta = (ClampMin = "500.0", UIMin = "800.0"))
-	float MaxLaunchSpeed = 2600.0f;
+	float MaxLaunchSpeed = 3000.0f;
+
+	/** 是否启用起跳/落地尘环 VFX 与物理表面音效 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Feedback")
+	bool bEnableTraversalFeedback = true;
+
+	/** 尘环 Niagara 特效（留空时运行时回退 /Game/NiagaraExamples/FX_Footstep/NS_Footstep_Gravel） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Feedback")
+	TObjectPtr<UNiagaraSystem> TraversalDustVFX = nullptr;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Feedback")
+	FVector TakeoffDustScale = FVector(1.25f, 1.25f, 1.25f);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Feedback")
+	FVector LandingDustScale = FVector(1.55f, 1.55f, 1.55f);
 
 	/** 运行时是否绘制青色抛物线调试轨迹 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Smart Jump Link|Debug")
 	bool bDrawDebugRuntime = false;
 
-	/** 同步 LinkStartRelative / LinkEndRelative 到引擎底层 SmartLinkComp 并刷新导航网格 */
+	/** 同步 LinkStartRelative / LinkEndRelative 与代价区域到底层 SmartLinkComp 并刷新导航网格 */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Smart Jump Link")
 	void SyncSmartLink();
 
@@ -83,6 +127,10 @@ private:
 	UFUNCTION()
 	void HandleSmartLinkReached(AActor* MovingActor, const FVector& DestinationPoint);
 
+	void TriggerOccupancyCooldown();
+	void EndOccupancyCooldown();
+	void SpawnTraversalFeedback(ACharacter* BotChar, bool bIsLanding);
+
 	void StartBallisticTraversal(ACharacter* BotChar, const FVector& DestCenter);
 	void TickVaultMonitor(TWeakObjectPtr<ACharacter> WeakBot);
 	void TickBallisticMonitor(TWeakObjectPtr<ACharacter> WeakBot);
@@ -94,16 +142,19 @@ private:
 		float ElapsedSeconds = 0.0f;
 		float MaxWaitSeconds = 1.5f;
 		bool bUsingVault = false;
+		bool bAddedTraversingTag = false;
 	};
 
 	TMap<TWeakObjectPtr<ACharacter>, FActiveBotTraversal> ActiveTraversals;
+	FTimerHandle OccupancyCooldownTimerHandle;
 };
 
 /**
  * 全图高低差智能跳跃链自动扫描生成器 (ADoomNavLinkAutoBuilder)
  *
  * 放置在关卡任意位置，Details 面板点一下 AutoScanAndBuildLinks：
- * 自动扫描包围盒内的屋顶边缘、上下高台与 330cm 冲刺断口，批量生成 ADoomSmartNavLink 到 AutoNavLinks 文件夹。
+ * - 高低差台沿拆分为单向 JumpUp（低端后撤 280–360cm 助跑）与单向 DropDown（贴边跳落），各自绑定独立 UNavArea 代价；
+ * - 平层断口保持双向 GapLeap（两端对称后撤助跑）。
  */
 UCLASS(Blueprintable, ClassGroup = (AI))
 class GAS_API ADoomNavLinkAutoBuilder : public AActor
@@ -137,9 +188,28 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Auto NavLink Builder", meta = (ClampMin = "80.0", ClampMax = "300.0"))
 	float GridStepCm = 140.0f;
 
-	/** 相邻跳跃桥最小间距（cm，防止同一条屋檐生成一排过密连线） */
+	/** 相邻同类型跳跃桥最小间距（cm，防止同一条屋檐生成一排过密连线） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Auto NavLink Builder", meta = (ClampMin = "120.0"))
 	float MinLinkSpacingCm = 280.0f;
+
+	// --- Running Leap 动量助跑偏移 ---
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Auto NavLink Builder|Running Leap", meta = (ClampMin = "120.0"))
+	float JumpUpPullbackMinCm = 280.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Auto NavLink Builder|Running Leap", meta = (ClampMin = "150.0"))
+	float JumpUpPullbackMaxCm = 360.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Auto NavLink Builder|Running Leap", meta = (ClampMin = "80.0"))
+	float JumpUpPullbackNarrowFallbackCm = 180.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Auto NavLink Builder|Running Leap", meta = (ClampMin = "30.0"))
+	float TopEdgeInsetCm = 75.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Auto NavLink Builder|Running Leap", meta = (ClampMin = "50.0"))
+	float DropDownLowOffsetCm = 115.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Auto NavLink Builder|Running Leap", meta = (ClampMin = "60.0"))
+	float GapLeapPullbackCm = 190.0f;
 
 	/** 要生成的智能导航桥蓝图类（在 BP_NavLinkAutoBuilder 中设为 BP_SmartNavLink） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Auto NavLink Builder")

@@ -1,6 +1,7 @@
 #include "DoomAttributeSet.h"
 #include "DoomBaseCharacter.h"
 #include "CombatJuiceSubsystem.h"
+#include "EnemyCombatDirector.h"
 #include "GASAudioSubsystem.h"
 #include "GameFramework/Pawn.h"
 #include "GameplayEffectExtension.h"
@@ -81,6 +82,10 @@ void UDoomAttributeSet::PostGameplayEffectExecute(const FGameplayEffectModCallba
 
 					if (!DoomChar->IsPlayerControlled())
 					{
+						if (UEnemyCombatDirector* Director = OwningActor->GetWorld() ? OwningActor->GetWorld()->GetSubsystem<UEnemyCombatDirector>() : nullptr)
+						{
+							Director->NotifyAllyDied(OwningActor);
+						}
 						if (UCombatJuiceSubsystem* JuiceSub = OwningActor->GetWorld() ? OwningActor->GetWorld()->GetSubsystem<UCombatJuiceSubsystem>() : nullptr)
 						{
 							JuiceSub->TriggerDeathDissolve(DoomChar, 0.85f);

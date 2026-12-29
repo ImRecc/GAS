@@ -4,10 +4,15 @@
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
+#include "Data/AeonixTypes.h"
+#include "Pathfinding/AeonixNavigationPath.h"
 #include "DroneFlightComponent.generated.h"
 
 class ACharacter;
+class UAeonixNavAgentComponent;
+class UCameraShakeBase;
 class UCharacterMovementComponent;
+class UNiagaraSystem;
 class USceneComponent;
 
 UENUM(BlueprintType)
@@ -20,13 +25,14 @@ enum class EDroneFlightMode : uint8
 };
 
 /**
- * 无人机 3D 战术飞行接管组件 (UDroneFlightComponent) — Stage 2 升级版
+ * 无人机 3D 战术飞行接管组件 (UDroneFlightComponent) — Option B (Aeonix SVO + 动态非匀速飞行)
  *
- * - MOVE_Flying 无地面重力 3D 高机动飞行（默认 780 cm/s）
- * - 14 向 3D Context Steering（6 主轴 + 8 对角）Interest - Danger 避障 + 友军空中分离排斥
- * - 8 扇区头顶方位槽调度（彻底摆脱地面 EQS_Bot_Flank）
- * - 半正弦急变向 + 滚转压弯（MaxRollBankDeg = 36°）+ 变向主动伺服脉冲音
- * - 动态悬停音频（高存在感音量/LPF/Pitch 曲线 + 威胁近距 Ducking）
+ * - 接入 AeonixNavigation 稀疏体素八叉树 (SVO) 异步 3D 寻路（若当前关卡无 Volume 自动优雅回退直飞 + Context Steering）；
+ * - 距离自适应飞行包线：远距高飞加速 (1380 cm/s / 880cm)，近距压低可控 (720 cm/s / 320cm)，相对目标高度封顶 <= 950cm 防超 Moveset 门槛；
+ * - 同步写入 CMC->MaxFlySpeed 与 Velocity（根治 PhysFlying 钳速锁死）；
+ * - 切弯降速 + 起步/出掩体爆发加速 + 半正弦急变向 + 14 向 3D Context Steering 局部避障 + 友军分离排斥；
+ * - 在途槽位承诺锁（防 StateTree 1.2s 刷槽折返抽搐）；
+ * - 外部接管锁 SetExternalFlightOverride（供自爆无人机三拍 50°–65° 跃升与 700->2250 cm/s 加速俯冲无冲突接管）。
  */
 UCLASS(ClassGroup = (AI), meta = (BlueprintSpawnableComponent))
 class GAS_API UDroneFlightComponent : public UActorComponent
@@ -36,12 +42,62 @@ class GAS_API UDroneFlightComponent : public UActorComponent
 public:
 	UDroneFlightComponent();
 
-	// --- 飞行动力 ---
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Flight", meta = (ClampMin = "100.0"))
+	// --- Aeonix 3D SVO 寻路 ---
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Aeonix")
+	bool bUseAeonixPathfinding = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Aeonix", meta = (ClampMin = "0.15"))
+	float AeonixRepathIntervalSec = 0.60f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Aeonix", meta = (ClampMin = "40.0"))
+	float WaypointReachRadiusCm = 135.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Aeonix")
+	bool bDrawAeonixDebugPath = false;
+
+	// --- 距离自适应动态速度与高度 ---
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight", meta = (ClampMin = "100.0"))
 	float CruiseSpeed = 780.0f;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight", meta = (ClampMin = "100.0"))
+	float NearDistanceCm = 700.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight", meta = (ClampMin = "200.0"))
+	float FarDistanceCm = 2400.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight", meta = (ClampMin = "100.0"))
+	float NearCruiseSpeed = 720.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight", meta = (ClampMin = "150.0"))
+	float FarCruiseSpeed = 1380.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight")
+	float NearDesiredHeightCm = 320.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight")
+	float FarDesiredHeightCm = 880.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight")
+	float MaxHeightAboveTargetCm = 950.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight", meta = (ClampMin = "1.0"))
+	float BurstSpeedMultiplier = 1.35f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight", meta = (ClampMin = "0.1"))
+	float BurstDurationSec = 0.50f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight", meta = (ClampMin = "0.2", ClampMax = "1.0"))
+	float MinTurnBrakeScale = 0.55f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight", meta = (ClampMin = "5.0", ClampMax = "90.0"))
+	float TurnBrakeStartAngleDeg = 25.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DynamicFlight", meta = (ClampMin = "0.2"))
+	float SlotCommitDurationSec = 2.2f;
+
+	// --- 基础飞行动力 ---
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Flight", meta = (ClampMin = "100.0"))
-	float MaxAcceleration = 2200.0f;
+	float MaxAcceleration = 2600.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Flight", meta = (ClampMin = "1.0"))
 	float TurnInterpSpeed = 7.5f;
@@ -53,7 +109,7 @@ public:
 	float DesiredHoverHeightAboveFloor = 380.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Flight")
-	float MaxHoverHeightAboveFloor = 720.0f;
+	float MaxHoverHeightAboveFloor = 1250.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Flight", meta = (ClampMin = "20.0"))
 	float ArrivalRadius = 110.0f;
@@ -82,7 +138,7 @@ public:
 	float OverheadSlotMinHeight = 320.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|OverheadSlot")
-	float OverheadSlotMaxHeight = 620.0f;
+	float OverheadSlotMaxHeight = 680.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|OverheadSlot", meta = (ClampMin = "0.8"))
 	float OverheadSlotRepickIntervalSec = 3.2f;
@@ -117,6 +173,9 @@ public:
 	float MaxPitchBankDeg = 22.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Visual")
+	float DiveVisualMaxPitchDeg = 55.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Visual")
 	float MaxRollBankDeg = 36.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Visual")
@@ -135,7 +194,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Spawn")
 	float InitialLiftHeightCm = 280.0f;
 
-	// --- 无人机 3D 音效调制（Stage 2 高存在感） ---
+	// --- 无人机 3D 音效调制 ---
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio")
 	bool bEnableDroneAudio = true;
 
@@ -143,28 +202,31 @@ public:
 	float HoverPitchMin = 0.85f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.5", ClampMax = "2.0"))
-	float HoverPitchMax = 1.42f;
+	float HoverPitchMax = 1.48f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.0", ClampMax = "2.5"))
-	float HoverVolumeMin = 1.05f;
+	float HoverVolumeMin = 0.95f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.0", ClampMax = "2.5"))
-	float HoverVolumeMax = 1.55f;
+	float HoverVolumeMax = 1.50f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "200.0", ClampMax = "20000.0"))
-	float HoverLowPassMinHz = 1800.0f;
+	float HoverLowPassMinHz = 2800.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "200.0", ClampMax = "20000.0"))
-	float HoverLowPassMaxHz = 18500.0f;
+	float HoverLowPassMaxHz = 19500.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "20.0"))
-	float ServoYawRateThresholdDeg = 95.0f;
+	float ServoYawRateThresholdDeg = 55.0f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "80.0"))
-	float ServoAccelJerkThreshold = 340.0f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "60.0"))
+	float ServoAccelJerkThreshold = 150.0f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.2"))
-	float ServoPulseCooldownSec = 0.55f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "40.0"))
+	float ServoVerticalDeltaThreshold = 120.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.15"))
+	float ServoPulseCooldownSec = 0.42f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio")
 	bool bTriggerThreatDuckOnCloseApproach = false;
@@ -181,7 +243,44 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.5"))
 	float FlybyCooldownSec = 3.0f;
 
+	// --- 被击落统一爆炸表现（防止双重爆炸：主动自爆由 GA_Bot_KamikazeExplode 负责） ---
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DeathExplosion")
+	bool bPlayExplosionOnShotDown = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DeathExplosion")
+	TObjectPtr<UNiagaraSystem> ShotDownExplosionVFX = nullptr;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DeathExplosion")
+	FVector ShotDownExplosionVFXScale = FVector(1.0f, 1.0f, 1.0f);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DeathExplosion")
+	TSubclassOf<UCameraShakeBase> ShotDownCameraShakeClass;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DeathExplosion", meta = (ClampMin = "0.0"))
+	float ShotDownCameraShakeInnerRadius = 220.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DeathExplosion", meta = (ClampMin = "10.0"))
+	float ShotDownCameraShakeOuterRadius = 1050.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DeathExplosion", meta = (ClampMin = "0.1"))
+	float ShotDownCameraShakeFalloff = 1.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DeathExplosion")
+	FLinearColor ShotDownFlashColor = FLinearColor(1.0f, 0.42f, 0.08f, 1.0f);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DeathExplosion", meta = (ClampMin = "0.0"))
+	float ShotDownFlashIntensity = 8500.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DeathExplosion", meta = (ClampMin = "50.0"))
+	float ShotDownFlashRadius = 600.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|DeathExplosion", meta = (ClampMin = "0.02"))
+	float ShotDownFlashLifeTime = 0.12f;
+
 	// --- 对外控制接口 ---
+	UFUNCTION(BlueprintCallable, Category = "Drone|DeathExplosion")
+	void HandleDroneDeathPresentation(AActor* KillerActor);
+
 	UFUNCTION(BlueprintCallable, Category = "Drone|Flight")
 	void SetFlightGoalLocation(FVector WorldLocation, float OptionalAcceptanceRadius = -1.0f);
 
@@ -197,6 +296,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Drone|Flight")
 	void StopFlightMovement();
 
+	/** 外部技能接管飞行（如自爆无人机 50°–65° 跃升与 700->2250 cm/s 加速俯冲），自动解锁 MaxFlySpeed 并清零飞行制动 */
+	UFUNCTION(BlueprintCallable, Category = "Drone|Flight")
+	void SetExternalFlightOverride(bool bOverride, float OverrideMaxFlySpeed = 2400.0f);
+
 	UFUNCTION(BlueprintCallable, Category = "Drone|Feedback")
 	void AddRecoilKick(FVector WorldImpulseDir, float Strength = 220.0f);
 
@@ -206,8 +309,14 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Drone|Visual")
 	void SetVisualTiltComponent(USceneComponent* InVisualComp);
 
+	UFUNCTION(BlueprintCallable, Category = "Drone|Audio")
+	void SetHoverAudioSuppressedForDive(bool bSuppressed, bool bHardCut = false);
+
 	UFUNCTION(BlueprintPure, Category = "Drone|Flight")
 	EDroneFlightMode GetCurrentFlightMode() const { return CurrentMode; }
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Flight")
+	bool IsExternalFlightOverrideActive() const { return bExternalFlightOverride; }
 
 protected:
 	virtual void BeginPlay() override;
@@ -215,9 +324,17 @@ protected:
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
 private:
-	FVector ComputeContextSteerDirection(const UWorld* World, const FVector& Origin, const FVector& DesiredDir, const FVector& CurrentVel);
-	void ApplyAltitudeClamp(const UWorld* World, const FVector& Origin, FVector& InOutDesiredVelocity) const;
-	void UpdateVisualBobAndTilt(float DeltaTime, const FVector& CurrentVelocity);
+	UFUNCTION()
+	void HandleAeonixPathComplete(EAeonixPathFindStatus PathFindStatus);
+
+	UFUNCTION()
+	void HandleOwnerDied(AActor* DeadActor, AActor* KillerActor);
+
+	void RequestAeonixPathTo(UWorld* World, const FVector& Origin, const FVector& Destination);
+	FVector GetActiveSteerTarget(const UWorld* World, const FVector& Origin, const FVector& FinalGoal);
+	FVector ComputeContextSteerDirection(const UWorld* World, const FVector& Origin, const FVector& DesiredDir, const FVector& CurrentVel, float ProbeLen);
+	void ApplyAltitudeClamp(const UWorld* World, const FVector& Origin, const AActor* FocusActor, float DesiredHeightAboveFloor, float MaxSpeedForClamp, FVector& InOutDesiredVelocity) const;
+	void UpdateVisualBobAndTilt(float DeltaTime, const FVector& CurrentVelocity, float EffectiveRefSpeed, float ActiveMaxPitchDeg);
 	void TriggerServoPulseSFX(UWorld* World, const FVector& Origin);
 
 	UPROPERTY(Transient)
@@ -232,6 +349,16 @@ private:
 	UPROPERTY(Transient)
 	TWeakObjectPtr<AActor> ChaseOrOrbitTarget;
 
+	UPROPERTY(Transient)
+	TObjectPtr<UAeonixNavAgentComponent> AeonixNavAgent = nullptr;
+
+	FAeonixNavigationPath ActiveAeonixPath;
+	TArray<FVector> AeonixWaypoints;
+	int32 CurrentWaypointIndex = 0;
+	FVector LastAeonixGoal = FVector::ZeroVector;
+	float AeonixRepathCooldownSec = 0.0f;
+	bool bAeonixPathPending = false;
+
 	EDroneFlightMode CurrentMode = EDroneFlightMode::Idle;
 	FVector GoalLocation = FVector::ZeroVector;
 	float ActiveAcceptanceRadius = 110.0f;
@@ -245,6 +372,12 @@ private:
 	FVector CachedContextSteerDir = FVector::ForwardVector;
 	float ContextEvalAccumSec = 0.0f;
 	float SlotRepickCountdown = 1.8f;
+	float SlotCommitRemainingSec = 0.0f;
+
+	float LosCheckAccumSec = 0.0f;
+	bool bPrevHadTargetLOS = true;
+	float BurstRemainingSec = 0.0f;
+	float CurrentDynamicSpeed = 780.0f;
 
 	float NextJukeCountdown = 2.0f;
 	float ActiveJukeElapsed = 0.0f;
@@ -259,4 +392,8 @@ private:
 	float PrevAudioYawDeg = 0.0f;
 	double LastServoPulseWorldTime = -10.0;
 	double LastThreatDuckWorldTime = -10.0;
+	bool bSuppressHoverForDive = false;
+	bool bExternalFlightOverride = false;
+	bool bDeathPresentationHandled = false;
+	float CachedNormalBrakingDecel = 1100.0f;
 };

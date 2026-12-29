@@ -66,6 +66,13 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anim|AimOffset", meta = (ClampMin = "1.0"))
 	float AimOffsetBlendSpeed = 10.0f;
 
+	// --- 双态架设姿态热切换资产（如 GRIM.exe 移动态 vs 重炮架设态） ---
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anim|Stance")
+	TObjectPtr<UAnimSequence> DeployedIdleAnim = nullptr;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anim|Stance")
+	TObjectPtr<UAimOffsetBlendSpace> DeployedAimOffsetBS = nullptr;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anim|Locomotion", meta = (ClampMin = "0.0"))
 	float MoveSpeedThreshold = 10.0f;
 
@@ -260,6 +267,9 @@ public:
 	bool bIsCombatStance = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "Anim|Combat")
+	bool bIsDeployedStance = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Anim|Combat")
 	bool bIsFullBodyMontage = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "Anim|Combat")
@@ -289,7 +299,7 @@ protected:
 	virtual void NativeThreadSafeUpdateAnimation(float DeltaSeconds) override;
 
 private:
-	void PullProfileAssets(bool bCombatStance);
+	void PullProfileAssets(bool bCombatStance, bool bDeployedStance = false);
 
 	FVector CachedVelocity = FVector::ZeroVector;
 	FRotator CachedActorRotation = FRotator::ZeroRotator;
@@ -298,6 +308,7 @@ private:
 	bool bCachedStaggered = false;
 	bool bCachedDead = false;
 	bool bCachedCombatStance = false;
+	bool bCachedDeployedStance = false;
 	bool bCachedFullBodyCurve = false;
 	bool bCachedAllowAimOffset = false;
 	float CachedAimYaw = 0.0f;

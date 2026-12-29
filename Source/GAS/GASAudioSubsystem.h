@@ -359,7 +359,7 @@ public:
 
 	/** 射线检测 Actor 脚下物理材质并触发对应脚步反馈 */
 	UFUNCTION(BlueprintCallable, Category = "GAS Audio|Feedback")
-	bool TriggerActorFootstep(AActor* StepActor, float VolumeScale = 1.0f);
+	bool TriggerActorFootstep(AActor* StepActor, float VolumeScale = 1.0f, float PitchScale = 1.0f);
 
 	/** 统一受击反馈（仅玩家造成伤害时播放 2D HitMarker；同时在受击点触发材质反馈） */
 	UFUNCTION(BlueprintCallable, Category = "GAS Audio|Feedback")

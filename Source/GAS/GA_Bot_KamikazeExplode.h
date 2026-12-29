@@ -73,6 +73,63 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "0.0"))
 	float DiveTurnRateDeg = 120.0f;
 
+	/** 自爆无人机跃升高点相对玩家的最小/最大仰角（度，硬上限 75° 防 90° 垂直砸顶） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "20.0", ClampMax = "75.0"))
+	float DiveApexElevationMinDeg = 50.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "20.0", ClampMax = "75.0"))
+	float DiveApexElevationMaxDeg = 65.0f;
+
+	/** 锁定后爬升至高点的时长与速度 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "0.15"))
+	float DiveClimbDurationSeconds = 0.35f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "300.0"))
+	float DiveClimbSpeed = 2200.0f;
+
+	/** 高点距离系数（相对玩家 2D 距离比例，决定爬升至玩家前方多远） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "0.15", ClampMax = "1.0"))
+	float DiveApexDistanceRatio = 0.55f;
+
+	/** 高点距玩家最小/最大水平半径（cm） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "150.0"))
+	float DiveApexMinRadiusCm = 360.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "250.0"))
+	float DiveApexMaxRadiusCm = 680.0f;
+
+	/** 抵达高点判定半径（cm） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "30.0"))
+	float DiveClimbArrivalRadiusCm = 95.0f;
+
+	/** 爬升速度追随插值速率 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "2.0"))
+	float DiveClimbAccelInterpSpeed = 16.0f;
+
+	/** 抵达高点压头停顿给玩家反应窗口的时长（秒） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "0.0", ClampMax = "0.5"))
+	float DiveApexHangSeconds = 0.06f;
+
+	/** 俯冲加速起始速度 -> 末端峰值速度与幂指数 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "200.0"))
+	float DiveStartSpeed = 1200.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "400.0"))
+	float DiveEndSpeed = 3000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "0.5", ClampMax = "4.0"))
+	float DiveAccelExponent = 1.30f;
+
+	/** 高点相对玩家的最小/最大高差封顶与顶棚净空 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "150.0"))
+	float DiveMinApexHeightOffsetCm = 340.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "300.0"))
+	float DiveMaxApexHeightOffsetCm = 950.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Dive", meta = (ClampMin = "40.0"))
+	float DiveApexCeilingClearanceCm = 110.0f;
+
 	/** 冲锋/俯冲开始后超过该时长仍未撞击则强制原地引爆（秒） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Timing", meta = (ClampMin = "0.1"))
 	float MaxAttackSeconds = 0.90f;
@@ -141,6 +198,24 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "0.02"))
 	float ImpactFlashLifeTime = 0.12f;
 
+	/** 自爆无人机俯冲攀升起始/峰值音高 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "0.5"))
+	float DiveRampPitchStart = 1.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "0.8"))
+	float DiveRampPitchEnd = 1.75f;
+
+	/** 自爆无人机俯冲高频蜂鸣起始/末端间隔（秒） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "0.03"))
+	float DiveBeepIntervalStart = 0.18f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "0.02"))
+	float DiveBeepIntervalEnd = 0.055f;
+
+	/** 引爆瞬间强切攀升音后保留的极短真空截断时长（秒） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Feedback", meta = (ClampMin = "0.0", ClampMax = "0.1"))
+	float PreDetonationCutoutSeconds = 0.030f;
+
 protected:
 	virtual void ActivateAbility(
 		const FGameplayAbilitySpecHandle Handle,
@@ -170,9 +245,12 @@ private:
 	void SetupWarningVisuals(AActor* Avatar);
 	void RestoreWarningVisuals(AActor* Avatar);
 	void TickWarningVisuals();
+	void TickClimbToApex();
+	void EnterApexHang();
 	void OnWarningFinished();
 	void TickDiveAndProximity();
 	void DetonateAndSelfDestruct();
+	void ExecuteFinalDetonation();
 
 	UPROPERTY()
 	TWeakObjectPtr<AActor> LockedTarget;
@@ -185,10 +263,18 @@ private:
 
 	FTimerHandle WarningVisualTimerHandle;
 	FTimerHandle WarningTimerHandle;
+	FTimerHandle ClimbTimerHandle;
+	FTimerHandle ApexHangTimerHandle;
 	FTimerHandle AttackTickTimerHandle;
+	FTimerHandle DetonationCutoutTimerHandle;
 
+	FVector DiveApexLocation = FVector::ZeroVector;
+	float ClimbElapsedSeconds = 0.0f;
 	float WarningElapsedSeconds = 0.0f;
 	float AttackElapsedSeconds = 0.0f;
 	float ActiveMaxAttackSeconds = 0.90f;
+	float DiveStartDistCm = 1200.0f;
+	float DiveBeepAccumSec = 0.0f;
 	bool bHasDetonated = false;
+	bool bFinalDetonationExecuted = false;
 };

@@ -8,7 +8,7 @@ public class GAS : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
-		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "GameplayAbilities", "GameplayTags", "GameplayTasks", "DeveloperSettings", "AIModule", "NavigationSystem", "Niagara", "CableComponent", "IKRig", "Json", "PhysicsCore", "UMG", "Slate", "SlateCore" });
+		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "GameplayAbilities", "GameplayTags", "GameplayTasks", "DeveloperSettings", "AIModule", "NavigationSystem", "Niagara", "CableComponent", "IKRig", "Json", "PhysicsCore", "UMG", "Slate", "SlateCore", "AeonixNavigation" });
  
 
         PrivateDependencyModuleNames.AddRange(new string[] { "AnimGraphRuntime" });

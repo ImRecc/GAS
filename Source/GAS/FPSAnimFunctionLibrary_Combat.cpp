@@ -3,6 +3,7 @@
 #include "FPSAnimFunctionLibrary.h"
 #include "DoomAttributeSet.h"
 #include "DoomBaseCharacter.h"
+#include "DroneFlightComponent.h"
 #include "CombatJuiceSubsystem.h"
 #include "EnemyAnimBase.h"
 #include "GASAudioSubsystem.h"
@@ -60,18 +61,45 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 			FGameplayEffectSpecHandle SpecHandle = TargetASC->MakeOutgoingSpec(EffectiveGEClass, 1.0f, Context);
 			if (SpecHandle.IsValid())
 			{
+				const FGameplayTag WeakspotTag = FGameplayTag::RequestGameplayTag(FName("Event.Hit.Weakspot"), false);
+				const bool bIsWeakspot = WeakspotTag.IsValid() && HitEventTag.IsValid() && HitEventTag.MatchesTag(WeakspotTag);
+
+				float EffectiveDamage = DamageAmount;
+				static const FGameplayTag DeployedTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Stance.Deployed"), false);
+				if (DeployedTag.IsValid()
+					&& TargetASC->HasMatchingGameplayTag(DeployedTag)
+					&& !bIsWeakspot
+					&& InstigatorActor
+					&& InstigatorActor != TargetActor)
+				{
+					const FVector ToInstigator2D = (InstigatorActor->GetActorLocation() - TargetActor->GetActorLocation()).GetSafeNormal2D();
+					const FVector Forward2D = TargetActor->GetActorForwardVector().GetSafeNormal2D();
+					if (!ToInstigator2D.IsNearlyZero() && FVector::DotProduct(Forward2D, ToInstigator2D) >= FMath::Cos(FMath::DegreesToRadians(55.0f)))
+					{
+						EffectiveDamage *= 0.72f;
+						if (UGASAudioSubsystem* AudioSub = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+						{
+							AudioSub->PlaySurfaceFeedback(
+								EGASFeedbackEvent::Impact,
+								EPhysicalSurface::SurfaceType2,
+								TargetActor->GetActorLocation() + FVector(0.0f, 0.0f, 55.0f),
+								-ToInstigator2D,
+								TargetActor
+							);
+						}
+					}
+				}
+
 				FGameplayTag DamageTag = FGameplayTag::RequestGameplayTag(FName("Data.Damage"), false);
 				if (DamageTag.IsValid())
 				{
-					SpecHandle.Data->SetSetByCallerMagnitude(DamageTag, -FMath::Abs(DamageAmount));
+					SpecHandle.Data->SetSetByCallerMagnitude(DamageTag, -FMath::Abs(EffectiveDamage));
 				}
 
 				TargetASC->ApplyGameplayEffectSpecToSelf(*SpecHandle.Data.Get());
 
 				if (UGASAudioSubsystem* AudioSub = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
 				{
-					const FGameplayTag WeakspotTag = FGameplayTag::RequestGameplayTag(FName("Event.Hit.Weakspot"), false);
-					const bool bIsWeakspot = WeakspotTag.IsValid() && HitEventTag.IsValid() && HitEventTag.MatchesTag(WeakspotTag);
 					AudioSub->NotifyCombatHit(InstigatorActor, TargetActor, bIsWeakspot, TargetActor->GetActorLocation(), FVector::UpVector);
 
 					if (InstigatorActor != TargetActor)
@@ -93,7 +121,7 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 									}
 								}
 								const APawn* InstPawn = Cast<APawn>(InstigatorActor);
-								if (InstPawn && InstPawn->IsPlayerControlled() && (bIsWeakspot || DamageAmount >= 28.0f))
+								if (InstPawn && InstPawn->IsPlayerControlled() && (bIsWeakspot || EffectiveDamage >= 28.0f))
 								{
 									JuiceSub->TriggerHitstop(bIsWeakspot ? 0.025f : 0.028f, 0.06f);
 								}
@@ -113,7 +141,7 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 					Payload.EventTag = HitEventTag;
 					Payload.Instigator = InstigatorActor;
 					Payload.Target = TargetActor;
-					Payload.EventMagnitude = DamageAmount;
+					Payload.EventMagnitude = EffectiveDamage;
 					UAbilitySystemBlueprintLibrary::SendGameplayEventToActor(TargetActor, HitEventTag, Payload);
 				}
 
@@ -740,9 +768,17 @@ int32 UFPSAnimFunctionLibrary::CFLF_TriggerPlayerKillChainExplosion(
 	}
 
 	const FVector Center = DeadBotActor->GetActorLocation();
-	if (UNiagaraSystem* VFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_ImpactSparks_Armor.NS_ImpactSparks_Armor")))
+	if (!DeadBotActor->FindComponentByClass<UDroneFlightComponent>())
 	{
-		UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, VFX, Center, FRotator::ZeroRotator);
+		UNiagaraSystem* VFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_GAS_KamikazeExplode_Small.NS_GAS_KamikazeExplode_Small"));
+		if (!VFX)
+		{
+			VFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_ImpactSparks_Armor.NS_ImpactSparks_Armor"));
+		}
+		if (VFX)
+		{
+			UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, VFX, Center, FRotator::ZeroRotator, FVector::OneVector, true, true, ENCPoolMethod::AutoRelease, true);
+		}
 	}
 
 	return CFLF_ExplodeRadialDamage(

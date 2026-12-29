@@ -1,11 +1,14 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "EnemyCombatDirector.h"
+#include "DoomBaseCharacter.h"
+#include "GASAudioSubsystem.h"
 #include "Kismet/GameplayStatics.h"
 #include "Camera/PlayerCameraManager.h"
 #include "GameFramework/PlayerController.h"
 #include "CollisionQueryParams.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 
 // ----------------------------------------------------------------------------
 // UEnemyCombatSettings 默认构造与分类
@@ -34,12 +37,18 @@ void UEnemyCombatDirector::Initialize(FSubsystemCollectionBase& Collection)
 		TokenTimeoutDuration = Settings->TokenTimeoutDuration;
 		PreemptionStrategy = Settings->PreemptionStrategy;
 		PlayerViewHalfAngleDeg = Settings->PlayerViewHalfAngleDeg;
+		BarkGlobalCooldownSeconds = Settings->BarkGlobalCooldownSeconds;
+		TacticalSpotReservationRadiusCm = Settings->TacticalSpotReservationRadiusCm;
+		TacticalSpotReservationDurationSec = Settings->TacticalSpotReservationDurationSec;
 	}
 
 	ActiveTokens.Empty();
 	EQSLastQueryTimeMap.Empty();
 	ActiveDroneSlots.Empty();
+	ActiveTacticalReservations.Empty();
+	SpottedNotifiedBots.Empty();
 	LastSwarmLeapGrantTime = -10.0;
+	LastGlobalBarkTimeSec = -10.0;
 }
 
 void UEnemyCombatDirector::Deinitialize()
@@ -47,6 +56,8 @@ void UEnemyCombatDirector::Deinitialize()
 	ActiveTokens.Empty();
 	EQSLastQueryTimeMap.Empty();
 	ActiveDroneSlots.Empty();
+	ActiveTacticalReservations.Empty();
+	SpottedNotifiedBots.Empty();
 	Super::Deinitialize();
 }
 
@@ -676,4 +687,220 @@ void UEnemyCombatDirector::SetPreemptionStrategy(EEnemyPreemptionStrategy NewStr
 void UEnemyCombatDirector::SetPlayerViewHalfAngle(float NewAngleDeg)
 {
 	PlayerViewHalfAngleDeg = FMath::Clamp(NewAngleDeg, 10.0f, 89.0f);
+}
+
+// ============================================================================
+// 小队战术点预订锁与战斗 Bark 语音总线 (Stage 4)
+// ============================================================================
+
+void UEnemyCombatDirector::CleanStaleReservations()
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		ActiveTacticalReservations.Empty();
+		return;
+	}
+
+	const float NowSec = World->GetTimeSeconds();
+	for (int32 i = ActiveTacticalReservations.Num() - 1; i >= 0; --i)
+	{
+		const FTacticalSpotReservation& Res = ActiveTacticalReservations[i];
+		if (!Res.BotActor.IsValid() || NowSec >= Res.ExpireTimeSeconds)
+		{
+			ActiveTacticalReservations.RemoveAt(i);
+			continue;
+		}
+		if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Res.BotActor.Get()))
+		{
+			if (DoomChar->bIsDead)
+			{
+				ActiveTacticalReservations.RemoveAt(i);
+			}
+		}
+	}
+}
+
+void UEnemyCombatDirector::ReserveTacticalSpot(AActor* BotActor, FVector WorldLocation, float DurationSeconds)
+{
+	UWorld* World = GetWorld();
+	if (!BotActor || !World)
+	{
+		return;
+	}
+
+	CleanStaleReservations();
+	const float EffectiveDuration = DurationSeconds > 0.1f ? DurationSeconds : TacticalSpotReservationDurationSec;
+	const float ExpireTime = World->GetTimeSeconds() + EffectiveDuration;
+
+	for (FTacticalSpotReservation& Res : ActiveTacticalReservations)
+	{
+		if (Res.BotActor.Get() == BotActor)
+		{
+			Res.ReservedLocation = WorldLocation;
+			Res.ExpireTimeSeconds = ExpireTime;
+			return;
+		}
+	}
+
+	FTacticalSpotReservation NewRes;
+	NewRes.BotActor = BotActor;
+	NewRes.ReservedLocation = WorldLocation;
+	NewRes.ExpireTimeSeconds = ExpireTime;
+	ActiveTacticalReservations.Add(NewRes);
+}
+
+void UEnemyCombatDirector::ReleaseTacticalSpot(AActor* BotActor)
+{
+	if (!BotActor)
+	{
+		return;
+	}
+	for (int32 i = ActiveTacticalReservations.Num() - 1; i >= 0; --i)
+	{
+		if (ActiveTacticalReservations[i].BotActor.Get() == BotActor)
+		{
+			ActiveTacticalReservations.RemoveAt(i);
+		}
+	}
+}
+
+float UEnemyCombatDirector::GetNearestAllyReservedSpotDistance(const AActor* QueryBot, const FVector& TestLocation) const
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return 100000.0f;
+	}
+
+	const float NowSec = World->GetTimeSeconds();
+	float MinDist = 100000.0f;
+	for (const FTacticalSpotReservation& Res : ActiveTacticalReservations)
+	{
+		AActor* Owner = Res.BotActor.Get();
+		if (!Owner || Owner == QueryBot || NowSec >= Res.ExpireTimeSeconds)
+		{
+			continue;
+		}
+		if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Owner))
+		{
+			if (DoomChar->bIsDead)
+			{
+				continue;
+			}
+		}
+		const float Dist = FVector::Dist2D(TestLocation, Res.ReservedLocation);
+		if (Dist < MinDist)
+		{
+			MinDist = Dist;
+		}
+	}
+	return MinDist;
+}
+
+bool UEnemyCombatDirector::TryTriggerSquadBark(AActor* SpeakerActor, EGASFeedbackEvent BarkEvent, float VolumeScale)
+{
+	UWorld* World = GetWorld();
+	if (!World || !IsValid(SpeakerActor) || BarkEvent == EGASFeedbackEvent::None)
+	{
+		return false;
+	}
+
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(SpeakerActor))
+	{
+		if (DoomChar->bIsDead)
+		{
+			return false;
+		}
+	}
+
+	const double NowSec = World->GetTimeSeconds();
+	if ((NowSec - LastGlobalBarkTimeSec) < static_cast<double>(BarkGlobalCooldownSeconds))
+	{
+		return false;
+	}
+
+	if (const APawn* PlayerPawn = UGameplayStatics::GetPlayerPawn(World, 0))
+	{
+		if (FVector::Dist(PlayerPawn->GetActorLocation(), SpeakerActor->GetActorLocation()) > 3600.0f)
+		{
+			return false;
+		}
+	}
+
+	UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>();
+	if (!AudioSub)
+	{
+		return false;
+	}
+
+	AudioSub->PlayGameplaySFX(
+		BarkEvent,
+		SpeakerActor->GetActorLocation() + FVector(0.0f, 0.0f, 75.0f),
+		SpeakerActor,
+		VolumeScale,
+		FMath::FRandRange(0.95f, 1.05f)
+	);
+	LastGlobalBarkTimeSec = NowSec;
+	return true;
+}
+
+void UEnemyCombatDirector::NotifyTargetSpotted(AActor* BotActor)
+{
+	if (!IsValid(BotActor))
+	{
+		return;
+	}
+
+	const TWeakObjectPtr<AActor> Key(BotActor);
+	if (SpottedNotifiedBots.Contains(Key))
+	{
+		return;
+	}
+
+	SpottedNotifiedBots.Add(Key);
+	TryTriggerSquadBark(BotActor, EGASFeedbackEvent::BotBark_SpotPlayer, 1.15f);
+}
+
+void UEnemyCombatDirector::NotifyAllyDied(AActor* DeadBotActor)
+{
+	if (!DeadBotActor)
+	{
+		return;
+	}
+
+	ReleaseAttackToken(DeadBotActor);
+	ReleaseDroneOverheadSlot(DeadBotActor);
+	ReleaseTacticalSpot(DeadBotActor);
+	SpottedNotifiedBots.Remove(TWeakObjectPtr<AActor>(DeadBotActor));
+
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	const FVector DeadLoc = DeadBotActor->GetActorLocation();
+	AActor* NearestAlly = nullptr;
+	float BestDistSq = FMath::Square(1800.0f);
+
+	for (TActorIterator<ADoomBaseCharacter> It(World); It; ++It)
+	{
+		ADoomBaseCharacter* Cand = *It;
+		if (!Cand || Cand == DeadBotActor || Cand->bIsDead || Cand->IsPlayerControlled())
+		{
+			continue;
+		}
+		const float DistSq = FVector::DistSquared(DeadLoc, Cand->GetActorLocation());
+		if (DistSq < BestDistSq)
+		{
+			BestDistSq = DistSq;
+			NearestAlly = Cand;
+		}
+	}
+
+	if (NearestAlly)
+	{
+		TryTriggerSquadBark(NearestAlly, EGASFeedbackEvent::BotBark_AllyDown, 1.15f);
+	}
 }

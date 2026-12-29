@@ -466,6 +466,40 @@ public:
 		float MaxTiltDeg = 35.0f,
 		float BaseYawOffset = -90.0f
 	);
+
+	/**
+	 * Stage 4 通用 C++ Utility AI 战术意图评分器（避开 UE-384337 与实验性 Consideration）
+	 * 支持：GRIM 双态架设/撤架、Wraith 狙击风筝迟滞（<950 / >=1250 cm）、墙角腰射与通用兵种评分。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_EvaluateBotTacticalIntent", Keywords = "AI Utility Intent Score GRIM Wraith Tactical CFLF"))
+	static void CFLF_EvaluateBotTacticalIntent(
+		AActor* BotActor,
+		AActor* TargetActor,
+		const FEnemyCombatInfo& CombatInfo,
+		const UEnemyMovesetData* MovesetData,
+		EEnemyMoveStyle MoveStyle,
+		const TMap<FGameplayTag, float>& LastUsedTimeMap,
+		float CurrentWorldTime,
+		float NoLOSDurationSeconds,
+		bool bIsDualStanceTurret,
+		bool bIsKitingSniper,
+		EEnemyTacticalIntent& OutIntent,
+		float& OutBestScore,
+		bool& bOutShouldCancelChargeBeam
+	);
+
+	/**
+	 * Stage 4 战术意图执行桥接（返回 true 表示已接管执行，false 时由调用方走常规 MoveStyle）
+	 */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_ExecuteBotTacticalIntent", Keywords = "AI Utility Intent Execute GRIM Wraith Kite Retreat CFLF"))
+	static bool CFLF_ExecuteBotTacticalIntent(
+		class AAIController* AIController,
+		AActor* TargetActor,
+		EEnemyTacticalIntent Intent,
+		class UEnvQuery* SniperPerchQuery = nullptr,
+		class UEnvQuery* SniperRetreatQuery = nullptr,
+		bool bIsKitingSniper = false
+	);
 #pragma endregion
 
 #pragma region UI, VFX & Pickups

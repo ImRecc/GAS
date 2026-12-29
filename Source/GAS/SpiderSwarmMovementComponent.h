@@ -11,12 +11,14 @@ class UCharacterMovementComponent;
 class USceneComponent;
 
 /**
- * 自爆蜘蛛虫群机动组件 (USpiderSwarmMovementComponent)
+ * 自爆蜘蛛虫群机动 + 程序化视觉驱动 + 爬行音频组件 (USpiderSwarmMovementComponent)
  *
  * - 820 cm/s 高速贴地爬行；
- * - 零 NavMesh 中断视觉随机微跳：仅调制 SkeletalMesh 的 RelativeLocation.Z，不离开地面、不打断 MoveTo，
- *   与 CFLF_AlignMeshToFloorSlope 旋转完全兼容；
- * - 半正弦急变向（Half-Sine Lateral Juke）：带 120cm 侧向墙体探测，防止撞墙抖动。
+ * - 零 NavMesh 中断视觉随机微跳（仅调制 SkeletalMesh RelativeLocation.Z）；
+ * - 半正弦急变向（带 120cm 侧向墙体安全探测）；
+ * - 统一输出斜坡法线对齐 + 程序化爬行摆动（Roll ±12° / Pitch ±5.5° / 呼吸缩放 ±5%）
+ *   + 急变向内侧压倾（±25°）+ 飞扑滞空抬头（+35°）与速度方向俯仰追踪；
+ * - 近距递增 3D 爬行托管循环音（SpiderCrawlLoop），滞空/静止/攻击/死亡自动淡出。
  */
 UCLASS(ClassGroup = (AI), meta = (BlueprintSpawnableComponent))
 class GAS_API USpiderSwarmMovementComponent : public UActorComponent
@@ -73,12 +75,57 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Juke", meta = (ClampMin = "50.0"))
 	float MinTargetDistForJukeCm = 300.0f;
 
+	// --- 程序化爬行 / 斜坡对齐 / 滞空姿态 ---
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|ProceduralAnim")
+	bool bEnableProceduralAnim = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|ProceduralAnim", meta = (ClampMin = "1.0"))
+	float FloorSlopeInterpSpeed = 12.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|ProceduralAnim", meta = (ClampMin = "0.0", ClampMax = "75.0"))
+	float MaxFloorSlopeTiltDeg = 35.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|ProceduralAnim", meta = (ClampMin = "0.5"))
+	float CrawlWobbleFreqHz = 6.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|ProceduralAnim", meta = (ClampMin = "0.0"))
+	float CrawlRollAmpDeg = 12.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|ProceduralAnim", meta = (ClampMin = "0.0"))
+	float CrawlPitchAmpDeg = 5.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|ProceduralAnim", meta = (ClampMin = "0.0", ClampMax = "0.25"))
+	float CrawlBreathScaleAmp = 0.05f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|ProceduralAnim", meta = (ClampMin = "0.0"))
+	float JukeBankRollDeg = 25.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|ProceduralAnim", meta = (ClampMin = "0.0", ClampMax = "75.0"))
+	float AirborneLaunchPitchDeg = 35.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|ProceduralAnim", meta = (ClampMin = "1.0"))
+	float VisualRotInterpSpeed = 14.0f;
+
+	// --- 近距爬行托管音频 ---
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Audio")
+	bool bEnableCrawlLoopAudio = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Audio", meta = (ClampMin = "0.4", ClampMax = "2.5"))
+	float CrawlAudioPitchMin = 0.85f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Audio", meta = (ClampMin = "0.4", ClampMax = "2.5"))
+	float CrawlAudioPitchMax = 1.38f;
+
 protected:
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
 private:
-	void RestoreMeshHeight(float DeltaTime);
+	void RestoreMeshPose(float DeltaTime);
+	void UpdateSlopeQuat(const ACharacter* Char, const UCharacterMovementComponent* CMC, float DeltaTime);
+	void ApplyMeshRotation(USceneComponent* Mesh, float ActorPitchDeg, float ActorRollDeg, float DeltaTime);
+	void UpdateCrawlLoopAudio(UWorld* World, ACharacter* Char, bool bShouldPlay, float GroundSpeed, float DeltaTime);
 
 	UPROPERTY(Transient)
 	TWeakObjectPtr<ACharacter> OwnerCharacter;
@@ -90,7 +137,14 @@ private:
 	TWeakObjectPtr<USceneComponent> VisualMesh;
 
 	FVector CachedMeshBaseRelLoc = FVector::ZeroVector;
+	FVector CachedMeshBaseRelScale = FVector::OneVector;
+	float BaseMeshYawOffsetDeg = -90.0f;
 	bool bHasCachedMeshBase = false;
+
+	FQuat CurrentSlopeTiltQuat = FQuat::Identity;
+	float CrawlPhaseRad = 0.0f;
+	float CrawlAudioModAccumSec = 0.0f;
+	double LastCrawlStartFailWorldTime = -10.0;
 
 	float NextHopCountdown = 1.0f;
 	float ActiveHopElapsed = 0.0f;
@@ -103,4 +157,5 @@ private:
 	float ActiveJukeDuration = 0.55f;
 	float ActiveJukeSign = 1.0f;
 	bool bIsJuking = false;
+	float ActiveJukeBankAlpha = 0.0f;
 };

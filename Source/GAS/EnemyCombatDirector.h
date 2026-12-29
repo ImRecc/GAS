@@ -6,6 +6,7 @@
 #include "Subsystems/WorldSubsystem.h"
 #include "Engine/DeveloperSettings.h"
 #include "EnemyMovesetData.h"
+#include "GASFeedbackData.h"
 #include "EnemyCombatDirector.generated.h"
 
 class APlayerCameraManager;
@@ -64,6 +65,18 @@ public:
 	/** 判定敌人是否处于玩家摄像机视野内的前向半角（度，默认 45° 对应 90° 视锥范围） */
 	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Preemption", meta = (ClampMin = "10.0", ClampMax = "89.0"))
 	float PlayerViewHalfAngleDeg = 45.0f;
+
+	/** 小队战斗 Bark 语音全局冷却（秒），防止多只 Bot 吵闹刷屏 */
+	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Squad Coordination", meta = (ClampMin = "0.5", UIMin = "0.5"))
+	float BarkGlobalCooldownSeconds = 3.5f;
+
+	/** 掩体/狙击高台战术预订锁防扎堆半径（厘米） */
+	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Squad Coordination", meta = (ClampMin = "100.0", UIMin = "100.0"))
+	float TacticalSpotReservationRadiusCm = 500.0f;
+
+	/** 战术预订锁默认有效时长（秒） */
+	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Squad Coordination", meta = (ClampMin = "0.5", UIMin = "0.5"))
+	float TacticalSpotReservationDurationSec = 4.0f;
 };
 
 /**
@@ -97,6 +110,21 @@ struct FDroneOverheadSlotRecord
 
 	UPROPERTY()
 	float AssignTimeSec = 0.0f;
+};
+
+USTRUCT()
+struct FTacticalSpotReservation
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	TWeakObjectPtr<AActor> BotActor;
+
+	UPROPERTY()
+	FVector ReservedLocation = FVector::ZeroVector;
+
+	UPROPERTY()
+	float ExpireTimeSeconds = 0.0f;
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnEnemyTokenRevoked, AActor*, RevokedEnemy);
@@ -238,9 +266,37 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Config")
 	float GetPlayerViewHalfAngle() const { return PlayerViewHalfAngleDeg; }
 
+	// ========================================================================
+	// 小队战术点预订锁与战斗 Bark 语音总线 (Stage 4)
+	// ========================================================================
+
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Squad")
+	void ReserveTacticalSpot(AActor* BotActor, FVector WorldLocation, float DurationSeconds = 4.0f);
+
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Squad")
+	void ReleaseTacticalSpot(AActor* BotActor);
+
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Squad")
+	float GetNearestAllyReservedSpotDistance(const AActor* QueryBot, const FVector& TestLocation) const;
+
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Squad")
+	bool TryTriggerSquadBark(AActor* SpeakerActor, EGASFeedbackEvent BarkEvent, float VolumeScale = 1.15f);
+
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Squad")
+	void NotifyTargetSpotted(AActor* BotActor);
+
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Squad")
+	void NotifyAllyDied(AActor* DeadBotActor);
+
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Config")
+	float GetTacticalSpotReservationRadiusCm() const { return TacticalSpotReservationRadiusCm; }
+
 protected:
 	/** 清理已销毁的 Actor 或持有超时的活动令牌 */
 	void CleanStaleTokens();
+
+	/** 清理失效或过期的战术点预订 */
+	void CleanStaleReservations();
 
 	/** 判断指定 Actor 是否处于玩家主摄像机视野内 */
 	bool IsActorInPlayerView(const AActor* TargetActor, const APlayerCameraManager* CamMgr) const;
@@ -259,6 +315,13 @@ private:
 	UPROPERTY()
 	TArray<FDroneOverheadSlotRecord> ActiveDroneSlots;
 
+	/** 地面 Bot 掩体/狙击高台战术点预订表（防扎堆） */
+	UPROPERTY()
+	TArray<FTacticalSpotReservation> ActiveTacticalReservations;
+
+	/** 已触发过首次发现目标 Bark 的 Bot 集合 */
+	TSet<TWeakObjectPtr<AActor>> SpottedNotifiedBots;
+
 	// 运行时配置缓存（初始化时从 UEnemyCombatSettings 读取）
 	int32 MaxMeleeTokens = 2;
 	int32 MaxRangedTokens = 3;
@@ -269,4 +332,8 @@ private:
 	float TokenTimeoutDuration = 6.0f;
 	EEnemyPreemptionStrategy PreemptionStrategy = EEnemyPreemptionStrategy::LongestHeld;
 	float PlayerViewHalfAngleDeg = 45.0f;
+	float BarkGlobalCooldownSeconds = 3.5f;
+	float TacticalSpotReservationRadiusCm = 500.0f;
+	float TacticalSpotReservationDurationSec = 4.0f;
+	double LastGlobalBarkTimeSec = -10.0;
 };

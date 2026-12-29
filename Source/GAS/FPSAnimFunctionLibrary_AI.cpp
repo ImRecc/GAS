@@ -16,10 +16,15 @@
 #include "DoomAttributeSet.h"
 #include "DoomBaseCharacter.h"
 #include "DroneFlightComponent.h"
+#include "EnemyAnimBase.h"
 #include "EnemyCombatDirector.h"
+#include "BotEQSContexts.h"
+#include "GA_Bot_ToggleDeployStance.h"
+#include "EnvironmentQuery/EnvQuery.h"
 #include "AIController.h"
 #include "Navigation/PathFollowingComponent.h"
 #include "NavigationSystem.h"
+#include "NavFilters/NavigationQueryFilter.h"
 #include "EngineUtils.h"
 
 // ----------------------------------------------------------------------------
@@ -734,7 +739,15 @@ void UFPSAnimFunctionLibrary::CFLF_MoveBotToTargetOrFlight(
 		}
 	}
 
-	AIController->MoveToActor(TargetActor, AcceptanceRadius, true, true, true, nullptr, true);
+	TSubclassOf<UNavigationQueryFilter> FilterClass = AIController->GetDefaultNavigationFilterClass();
+	if (!FilterClass)
+	{
+		if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(AIController->GetPawn()))
+		{
+			FilterClass = DoomChar->BotNavFilterClass;
+		}
+	}
+	AIController->MoveToActor(TargetActor, AcceptanceRadius, true, true, true, FilterClass, true);
 }
 
 bool UFPSAnimFunctionLibrary::CFLF_IsBotAirborneOrLaunching(const AActor* BotActor)
@@ -742,6 +755,15 @@ bool UFPSAnimFunctionLibrary::CFLF_IsBotAirborneOrLaunching(const AActor* BotAct
 	if (!BotActor)
 	{
 		return false;
+	}
+
+	if (const UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(const_cast<AActor*>(BotActor)))
+	{
+		static const FGameplayTag TraversingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.TraversingLink"), false);
+		if (TraversingTag.IsValid() && ASC->HasMatchingGameplayTag(TraversingTag))
+		{
+			return true;
+		}
 	}
 
 	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotActor))
@@ -828,6 +850,25 @@ bool UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(
 
 	const FVector BotLoc = BotPawn->GetActorLocation();
 	const FVector TargetLoc = TargetActor->GetActorLocation();
+	const float AbsHeightDiff = FMath::Abs(TargetLoc.Z - BotLoc.Z);
+	const float Dist2D = FVector::Dist2D(BotLoc, TargetLoc);
+
+	// 关键修复：Chase 怪（如小蜘蛛）若已被甩开或玩家离开当前高台高度，绝不能被锁死在屋顶原地横移，立即重新寻路追下 SmartLink_Drop
+	if (AbsHeightDiff > 110.0f || Dist2D > 360.0f)
+	{
+		TSubclassOf<UNavigationQueryFilter> FilterClass = AIController->GetDefaultNavigationFilterClass();
+		if (!FilterClass)
+		{
+			if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotPawn))
+			{
+				FilterClass = DoomChar->BotNavFilterClass;
+			}
+		}
+		AIController->SetFocus(TargetActor);
+		AIController->MoveToActor(TargetActor, 120.0f, true, true, true, FilterClass, true);
+		return true;
+	}
+
 	const FVector ToTarget2D = (TargetLoc - BotLoc).GetSafeNormal2D();
 	if (ToTarget2D.IsNearlyZero())
 	{
@@ -836,7 +877,6 @@ bool UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(
 
 	const FVector RightDir(-ToTarget2D.Y, ToTarget2D.X, 0.0f);
 	const float SideSign = FMath::RandBool() ? 1.0f : -1.0f;
-	const float Dist2D = FVector::Dist2D(BotLoc, TargetLoc);
 	float ForwardBias = 0.0f;
 	if (Dist2D < 480.0f)
 	{
@@ -866,7 +906,15 @@ bool UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(
 	}
 
 	AIController->SetFocus(TargetActor);
-	AIController->MoveToLocation(FinalLoc, 45.0f, true, true, false, true);
+	TSubclassOf<UNavigationQueryFilter> FilterClass = AIController->GetDefaultNavigationFilterClass();
+	if (!FilterClass)
+	{
+		if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotPawn))
+		{
+			FilterClass = DoomChar->BotNavFilterClass;
+		}
+	}
+	AIController->MoveToLocation(FinalLoc, 45.0f, true, true, false, true, FilterClass, true);
 	return true;
 }
 
@@ -890,4 +938,358 @@ FVector UFPSAnimFunctionLibrary::CFLF_ComputeLeadAimLocation(
 	const FVector Vel = TargetActor->GetVelocity();
 	const FVector Vel2D(Vel.X, Vel.Y, 0.0f);
 	return TargetCenter + Vel2D * FlightTime;
+}
+
+// ============================================================================
+// Stage 4: C++ Utility AI 战术意图评分与执行桥接（Option A — 零 UE-384337）
+// ============================================================================
+
+namespace BotTacticalUtilityInternal
+{
+	/** 缓存 Wraith 狙击手原始 WalkSpeed，避免反复 1.15x 叠乘导致速度漂移 */
+	static TMap<TWeakObjectPtr<AActor>, float> SniperBaseSpeedCache;
+
+	static void UpdateSniperKiteSpeed(AActor* BotActor, bool bKitingActive)
+	{
+		ACharacter* Char = Cast<ACharacter>(BotActor);
+		UCharacterMovementComponent* CMC = Char ? Char->GetCharacterMovement() : nullptr;
+		if (!CMC)
+		{
+			return;
+		}
+
+		const TWeakObjectPtr<AActor> Key(BotActor);
+		if (bKitingActive)
+		{
+			float* CachedBase = SniperBaseSpeedCache.Find(Key);
+			if (!CachedBase)
+			{
+				CachedBase = &SniperBaseSpeedCache.Add(Key, CMC->MaxWalkSpeed);
+			}
+			CMC->MaxWalkSpeed = FMath::Max(180.0f, (*CachedBase) * 1.15f);
+		}
+		else if (float* CachedBase = SniperBaseSpeedCache.Find(Key))
+		{
+			CMC->MaxWalkSpeed = *CachedBase;
+			SniperBaseSpeedCache.Remove(Key);
+		}
+	}
+
+	static void CancelChargeBeamAndGlint(AActor* BotActor)
+	{
+		if (!BotActor)
+		{
+			return;
+		}
+		if (UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotActor))
+		{
+			static const FGameplayTag ChargeBeamTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.ChargeBeam"), false);
+			if (ChargeBeamTag.IsValid())
+			{
+				FGameplayTagContainer CancelTags;
+				CancelTags.AddTag(ChargeBeamTag);
+				ASC->CancelAbilities(&CancelTags);
+			}
+		}
+		if (UEnemyRigDriverComponent* Rig = BotActor->FindComponentByClass<UEnemyRigDriverComponent>())
+		{
+			Rig->StopSniperGlint();
+		}
+	}
+}
+
+void UFPSAnimFunctionLibrary::CFLF_EvaluateBotTacticalIntent(
+	AActor* BotActor,
+	AActor* TargetActor,
+	const FEnemyCombatInfo& CombatInfo,
+	const UEnemyMovesetData* MovesetData,
+	EEnemyMoveStyle MoveStyle,
+	const TMap<FGameplayTag, float>& LastUsedTimeMap,
+	float CurrentWorldTime,
+	float NoLOSDurationSeconds,
+	bool bIsDualStanceTurret,
+	bool bIsKitingSniper,
+	EEnemyTacticalIntent& OutIntent,
+	float& OutBestScore,
+	bool& bOutShouldCancelChargeBeam)
+{
+	OutIntent = EEnemyTacticalIntent::PositionFlank;
+	OutBestScore = 0.0f;
+	bOutShouldCancelChargeBeam = false;
+
+	if (!IsValid(BotActor) || !IsValid(TargetActor))
+	{
+		return;
+	}
+
+	UWorld* World = BotActor->GetWorld();
+	UEnemyCombatDirector* Director = World ? World->GetSubsystem<UEnemyCombatDirector>() : nullptr;
+	if (Director)
+	{
+		Director->NotifyTargetSpotted(BotActor);
+	}
+
+	UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotActor);
+	const bool bAirborne = CFLF_IsBotAirborneOrLaunching(BotActor);
+
+	static const FGameplayTag StaggeredTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+	static const FGameplayTag DeployedTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Stance.Deployed"), false);
+	static const FGameplayTag SniperKitingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.SniperKiting"), false);
+
+	const bool bStaggered = ASC && StaggeredTag.IsValid() && ASC->HasMatchingGameplayTag(StaggeredTag);
+	const bool bDeployed = ASC && DeployedTag.IsValid() && ASC->HasMatchingGameplayTag(DeployedTag);
+
+	// GRIM 硬直时强制撤架，绝不永久定身
+	if (bIsDualStanceTurret && bStaggered && bDeployed)
+	{
+		UGA_Bot_ToggleDeployStance::ForceUndeployIfDeployed(BotActor, 480.0f);
+		OutIntent = EEnemyTacticalIntent::NoTokenGuard;
+		OutBestScore = 100.0f;
+		return;
+	}
+
+	// 探测当前是否存在冷却就绪的合法招式及可用令牌
+	FEnemyMoveRule CandidateMove;
+	const bool bHasMove = (MovesetData != nullptr) && CFLF_PickBestEnemyMove(
+		MovesetData, CombatInfo, ASC, LastUsedTimeMap, CurrentWorldTime, CandidateMove);
+	const bool bCanTakeToken = bHasMove && (!Director || Director->CanRequestAttackToken(BotActor, CandidateMove.TokenType));
+
+	// 1. GRIM.exe 双态重装炮台评分
+	if (bIsDualStanceTurret)
+	{
+		if (bDeployed)
+		{
+			if (NoLOSDurationSeconds > 2.5f || CombatInfo.Distance2D < 650.0f || CombatInfo.AngleToTarget > 100.0f)
+			{
+				OutIntent = EEnemyTacticalIntent::UndeployStance;
+				OutBestScore = 100.0f;
+				return;
+			}
+			if (bCanTakeToken)
+			{
+				OutIntent = EEnemyTacticalIntent::Attack;
+				OutBestScore = 90.0f;
+				return;
+			}
+			OutIntent = EEnemyTacticalIntent::NoTokenGuard;
+			OutBestScore = 50.0f;
+			return;
+		}
+		else
+		{
+			const bool bGoodDeployPos = !bAirborne
+				&& CombatInfo.Distance2D >= 900.0f
+				&& CombatInfo.Distance2D <= 2800.0f
+				&& CombatInfo.bHasLineOfSight
+				&& CombatInfo.AngleToTarget <= 50.0f;
+			if (bGoodDeployPos)
+			{
+				OutIntent = EEnemyTacticalIntent::DeployStance;
+				OutBestScore = 95.0f;
+				return;
+			}
+		}
+	}
+
+	// 2. Wraith 远距风筝狙击手评分（950 / 1250 cm 迟滞带防抖）
+	if (bIsKitingSniper && ASC && SniperKitingTag.IsValid())
+	{
+		bool bCurrentlyKiting = ASC->HasMatchingGameplayTag(SniperKitingTag);
+		if (CombatInfo.Distance2D < 950.0f)
+		{
+			if (!bCurrentlyKiting)
+			{
+				ASC->AddLooseGameplayTag(SniperKitingTag);
+				bCurrentlyKiting = true;
+			}
+			bOutShouldCancelChargeBeam = true;
+		}
+		else if (bCurrentlyKiting && CombatInfo.Distance2D >= 1250.0f)
+		{
+			ASC->RemoveLooseGameplayTag(SniperKitingTag);
+			bCurrentlyKiting = false;
+			BotTacticalUtilityInternal::UpdateSniperKiteSpeed(BotActor, false);
+		}
+
+		if (bCurrentlyKiting)
+		{
+			// 墙角检测：< 500 cm 且后背 220 cm 内有静态墙体阻挡 -> 紧急腰射自卫
+			bool bCornered = false;
+			if (CombatInfo.Distance2D < 500.0f && World)
+			{
+				const FVector Away2D = (BotActor->GetActorLocation() - TargetActor->GetActorLocation()).GetSafeNormal2D();
+				if (!Away2D.IsNearlyZero())
+				{
+					FHitResult BackHit;
+					FCollisionQueryParams BackParams(SCENE_QUERY_STAT(SniperCornerCheck), false, BotActor);
+					BackParams.AddIgnoredActor(BotActor);
+					const FVector Start = BotActor->GetActorLocation() + FVector(0.0f, 0.0f, 40.0f);
+					bCornered = World->LineTraceSingleByChannel(BackHit, Start, Start + Away2D * 220.0f, ECC_WorldStatic, BackParams);
+				}
+			}
+
+			if (bCornered)
+			{
+				OutIntent = EEnemyTacticalIntent::SniperPanicFire;
+				OutBestScore = 110.0f;
+			}
+			else
+			{
+				OutIntent = EEnemyTacticalIntent::SniperKiteRetreat;
+				OutBestScore = 105.0f;
+			}
+			return;
+		}
+
+		if (bCanTakeToken && !bAirborne)
+		{
+			OutIntent = EEnemyTacticalIntent::Attack;
+			OutBestScore = 88.0f + (CombatInfo.bHasLineOfSight ? 10.0f : 0.0f);
+		}
+		else
+		{
+			OutIntent = EEnemyTacticalIntent::PositionFlank;
+			OutBestScore = 75.0f;
+		}
+		return;
+	}
+
+	// 3. 通用兵种 Utility 评分（Murdock / 远程兵 / 近战 / 蜘蛛 / 无人机）
+	const float ScoreAttack = (bCanTakeToken && !bAirborne)
+		? (80.0f + (CombatInfo.bHasLineOfSight ? 12.0f : 0.0f) + (CombatInfo.bInPlayerView ? 6.0f : 0.0f))
+		: 0.0f;
+	const float ScorePosition = (MoveStyle == EEnemyMoveStyle::Stationary) ? 0.0f : (CombatInfo.bHasLineOfSight ? 45.0f : 65.0f);
+	const float ScoreNoTokenGuard = (bHasMove && !bCanTakeToken) ? 58.0f : 25.0f;
+
+	if (ScoreAttack >= ScorePosition && ScoreAttack >= ScoreNoTokenGuard && ScoreAttack > 0.0f)
+	{
+		OutIntent = EEnemyTacticalIntent::Attack;
+		OutBestScore = ScoreAttack;
+	}
+	else if (ScoreNoTokenGuard >= ScorePosition)
+	{
+		OutIntent = EEnemyTacticalIntent::NoTokenGuard;
+		OutBestScore = ScoreNoTokenGuard;
+	}
+	else
+	{
+		OutIntent = EEnemyTacticalIntent::PositionFlank;
+		OutBestScore = ScorePosition;
+	}
+}
+
+bool UFPSAnimFunctionLibrary::CFLF_ExecuteBotTacticalIntent(
+	AAIController* AIController,
+	AActor* TargetActor,
+	EEnemyTacticalIntent Intent,
+	UEnvQuery* SniperPerchQuery,
+	UEnvQuery* SniperRetreatQuery,
+	bool bIsKitingSniper)
+{
+	if (!AIController || !IsValid(TargetActor))
+	{
+		return false;
+	}
+
+	APawn* BotPawn = AIController->GetPawn();
+	if (!BotPawn)
+	{
+		return false;
+	}
+
+	UWorld* World = BotPawn->GetWorld();
+	UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotPawn);
+
+	if (bIsKitingSniper && ASC)
+	{
+		static const FGameplayTag SniperKitingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.SniperKiting"), false);
+		const bool bActiveKite = SniperKitingTag.IsValid() && ASC->HasMatchingGameplayTag(SniperKitingTag);
+		BotTacticalUtilityInternal::UpdateSniperKiteSpeed(BotPawn, bActiveKite);
+	}
+
+	switch (Intent)
+	{
+	case EEnemyTacticalIntent::DeployStance:
+	case EEnemyTacticalIntent::UndeployStance:
+		if (ASC)
+		{
+			static const FGameplayTag ToggleTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Stance.ToggleDeploy"), false);
+			if (ToggleTag.IsValid())
+			{
+				FGameplayTagContainer ActivateTags;
+				ActivateTags.AddTag(ToggleTag);
+				ASC->TryActivateAbilitiesByTag(ActivateTags);
+				return true;
+			}
+		}
+		return false;
+
+	case EEnemyTacticalIntent::SniperKiteRetreat:
+		BotTacticalUtilityInternal::CancelChargeBeamAndGlint(BotPawn);
+		BotTacticalUtilityInternal::UpdateSniperKiteSpeed(BotPawn, true);
+		AIController->SetFocus(TargetActor);
+		if (SniperRetreatQuery)
+		{
+			UBotEQSBlueprintLibrary::CFLF_RunBotTacticalEQS(AIController, SniperRetreatQuery, nullptr, 80.0f, 0.85f, false);
+			return true;
+		}
+		if (World)
+		{
+			const FVector Away2D = (BotPawn->GetActorLocation() - TargetActor->GetActorLocation()).GetSafeNormal2D();
+			if (!Away2D.IsNearlyZero())
+			{
+				const FVector RetreatCand = BotPawn->GetActorLocation() + Away2D * 650.0f;
+				FVector RetreatGoal = RetreatCand;
+				if (UNavigationSystemV1* NavSys = UNavigationSystemV1::GetCurrent(World))
+				{
+					FNavLocation Projected;
+					if (NavSys->ProjectPointToNavigation(RetreatCand, Projected, FVector(220.0f, 220.0f, 200.0f)))
+					{
+						RetreatGoal = Projected.Location;
+					}
+				}
+				AIController->MoveToLocation(RetreatGoal, 60.0f, true, true, false, true, AIController->GetDefaultNavigationFilterClass(), true);
+				return true;
+			}
+		}
+		return false;
+
+	case EEnemyTacticalIntent::SniperPanicFire:
+		BotTacticalUtilityInternal::CancelChargeBeamAndGlint(BotPawn);
+		if (ASC)
+		{
+			static const FGameplayTag PanicTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.SniperPanicHipfire"), false);
+			if (PanicTag.IsValid())
+			{
+				FGameplayTagContainer ActivateTags;
+				ActivateTags.AddTag(PanicTag);
+				ASC->TryActivateAbilitiesByTag(ActivateTags);
+				return true;
+			}
+		}
+		return false;
+
+	case EEnemyTacticalIntent::PositionFlank:
+		if (bIsKitingSniper && SniperPerchQuery)
+		{
+			UBotEQSBlueprintLibrary::CFLF_RunBotTacticalEQS(AIController, SniperPerchQuery, nullptr, 90.0f, 1.4f, false);
+			return true;
+		}
+		return false;
+
+	case EEnemyTacticalIntent::NoTokenGuard:
+	{
+		static const FGameplayTag DeployedTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Stance.Deployed"), false);
+		if (ASC && DeployedTag.IsValid() && ASC->HasMatchingGameplayTag(DeployedTag))
+		{
+			AIController->SetFocus(TargetActor);
+			return true;
+		}
+		CFLF_StepTokenGuardStrafe(AIController, TargetActor, 220.0f, 1.4f);
+		return true;
+	}
+
+	default:
+		return false;
+	}
 }

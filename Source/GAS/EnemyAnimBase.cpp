@@ -13,6 +13,8 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SphereComponent.h"
 #include "DoomBaseCharacter.h"
+#include "DroneFlightComponent.h"
+#include "EnemyCombatDirector.h"
 #include "Engine/CollisionProfile.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
@@ -117,7 +119,7 @@ void UEnemyMasterAnimInstance::NativeInitializeAnimation()
 	PullProfileAssets(false);
 }
 
-void UEnemyMasterAnimInstance::PullProfileAssets(bool bCombatStance)
+void UEnemyMasterAnimInstance::PullProfileAssets(bool bCombatStance, bool bDeployedStance)
 {
 	if (!AnimProfile)
 	{
@@ -125,10 +127,17 @@ void UEnemyMasterAnimInstance::PullProfileAssets(bool bCombatStance)
 	}
 
 	ActiveLocomotionBS = AnimProfile->LocomotionBS;
-	ActiveIdleAnim = (bCombatStance && AnimProfile->CombatIdleAnim) ? AnimProfile->CombatIdleAnim : AnimProfile->IdleAnim;
+	if (bDeployedStance && AnimProfile->DeployedIdleAnim)
+	{
+		ActiveIdleAnim = AnimProfile->DeployedIdleAnim;
+	}
+	else
+	{
+		ActiveIdleAnim = (bCombatStance && AnimProfile->CombatIdleAnim) ? AnimProfile->CombatIdleAnim : AnimProfile->IdleAnim;
+	}
 	ActiveFallLoopAnim = AnimProfile->FallLoopAnim ? AnimProfile->FallLoopAnim : ActiveIdleAnim;
 	ActiveLandAnim = AnimProfile->LandAnim ? AnimProfile->LandAnim : ActiveIdleAnim;
-	ActiveAimOffsetBS = AnimProfile->AimOffsetBS;
+	ActiveAimOffsetBS = (bDeployedStance && AnimProfile->DeployedAimOffsetBS) ? AnimProfile->DeployedAimOffsetBS : AnimProfile->AimOffsetBS;
 }
 
 void UEnemyMasterAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
@@ -190,13 +199,19 @@ void UEnemyMasterAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
 		static const FGameplayTag AttackingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Attacking"), false);
 		static const FGameplayTag StaggerTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
 		static const FGameplayTag DeadTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"), false);
+		static const FGameplayTag DeployedTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Stance.Deployed"), false);
 
 		bCachedAttacking = AttackingTag.IsValid() && ASC->HasMatchingGameplayTag(AttackingTag);
 		bCachedStaggered = StaggerTag.IsValid() && ASC->HasMatchingGameplayTag(StaggerTag);
+		bCachedDeployedStance = DeployedTag.IsValid() && ASC->HasMatchingGameplayTag(DeployedTag);
 		if (DeadTag.IsValid() && ASC->HasMatchingGameplayTag(DeadTag))
 		{
 			bCachedDead = true;
 		}
+	}
+	else
+	{
+		bCachedDeployedStance = false;
 	}
 
 	bCachedCombatStance = (FocusActor != nullptr) || bCachedAttacking;
@@ -208,8 +223,8 @@ void UEnemyMasterAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
 		CachedReferenceWalkSpeed = FMath::Max(50.0f, AnimProfile->ReferenceWalkSpeed);
 		CachedLocomotionPlayRateScale = FMath::Max(0.1f, AnimProfile->LocomotionPlayRateScale);
 		CachedAimOffsetBlendSpeed = FMath::Max(1.0f, AnimProfile->AimOffsetBlendSpeed);
-		bCachedAllowAimOffset = AnimProfile->bEnableAimOffset && (AnimProfile->AimOffsetBS != nullptr);
-		PullProfileAssets(bCachedCombatStance);
+		PullProfileAssets(bCachedCombatStance, bCachedDeployedStance);
+		bCachedAllowAimOffset = AnimProfile->bEnableAimOffset && (ActiveAimOffsetBS != nullptr);
 	}
 	else
 	{
@@ -231,6 +246,7 @@ void UEnemyMasterAnimInstance::NativeThreadSafeUpdateAnimation(float DeltaSecond
 	bShouldMove = GroundSpeed > CachedMoveThreshold;
 	bIsAirborne = bCachedAirborne;
 	bIsCombatStance = bCachedCombatStance;
+	bIsDeployedStance = bCachedDeployedStance;
 	bIsFullBodyMontage = bCachedFullBodyCurve;
 	bIsAttacking = bCachedAttacking;
 	bIsStaggered = bCachedStaggered;
@@ -641,6 +657,16 @@ bool UEnemyRigDriverComponent::PlayDirectionalLightHitReact(AActor* InstigatorAc
 
 bool UEnemyRigDriverComponent::PrepareUnifiedDeath(AActor* KillerActor, float& OutDestroyDelaySeconds)
 {
+	if (AActor* Owner = GetOwner())
+	{
+		if (UDroneFlightComponent* FlightComp = Owner->FindComponentByClass<UDroneFlightComponent>())
+		{
+			FlightComp->HandleDroneDeathPresentation(KillerActor);
+			OutDestroyDelaySeconds = 0.05f;
+			return true;
+		}
+	}
+
 	if (!AnimProfile)
 	{
 		return false;
@@ -883,6 +909,11 @@ void UEnemyRigDriverComponent::StartSniperGlint(float InitialSizeCm, float MaxSi
 	SetSniperGlintBillboardSize(GlintInitialSizeCm);
 	SniperGlintComp->SetHiddenInGame(false);
 	SniperGlintComp->SetVisibility(true);
+
+	if (UEnemyCombatDirector* Director = World->GetSubsystem<UEnemyCombatDirector>())
+	{
+		Director->TryTriggerSquadBark(Owner, EGASFeedbackEvent::BotBark_SniperLock, 1.15f);
+	}
 
 	World->GetTimerManager().SetTimer(
 		GlintTickTimerHandle,

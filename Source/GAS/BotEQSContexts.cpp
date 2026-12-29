@@ -92,6 +92,10 @@ namespace BotEQSInternal
 						}
 						else
 						{
+							if (UEnemyCombatDirector* Director = BotPawn->GetWorld() ? BotPawn->GetWorld()->GetSubsystem<UEnemyCombatDirector>() : nullptr)
+							{
+								Director->ReserveTacticalSpot(BotPawn, BestLocation, 4.0f);
+							}
 							AIC->MoveToLocation(
 								BestLocation,
 								AcceptanceRadius,
@@ -99,7 +103,7 @@ namespace BotEQSInternal
 								true,  // bUsePathfinding
 								false, // bProjectDestinationToNavigation
 								true,  // bCanStrafe
-								nullptr,
+								AIC->GetDefaultNavigationFilterClass(),
 								true   // bAllowPartialPath
 							);
 						}

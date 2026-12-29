@@ -4,9 +4,11 @@
 
 #include "AIController.h"
 #include "Camera/CameraShakeBase.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/MeshComponent.h"
 #include "DoomBaseCharacter.h"
 #include "CombatJuiceSubsystem.h"
+#include "DroneFlightComponent.h"
 #include "Engine/World.h"
 #include "FPSAnimFunctionLibrary.h"
 #include "GameFramework/Character.h"
@@ -23,6 +25,7 @@ namespace KamikazeInternal
 	static const FName ParamStrengthSpaced(TEXT("Emissive Strenght"));
 	static const FName ParamStrengthCamel(TEXT("EmissiveStrength"));
 	static const FName ParamTintSpaced(TEXT("Emissive Tint"));
+	static const FName DiveRampLoopKey(TEXT("DroneDiveRamp"));
 }
 
 UGA_Bot_KamikazeExplode::UGA_Bot_KamikazeExplode()
@@ -193,8 +196,11 @@ void UGA_Bot_KamikazeExplode::ActivateAbility(
 	const FGameplayEventData* TriggerEventData)
 {
 	bHasDetonated = false;
+	bFinalDetonationExecuted = false;
 	WarningElapsedSeconds = 0.0f;
+	ClimbElapsedSeconds = 0.0f;
 	AttackElapsedSeconds = 0.0f;
+	DiveBeepAccumSec = 0.0f;
 
 	if (!CommitAbility(Handle, ActorInfo, ActivationInfo))
 	{
@@ -227,16 +233,62 @@ void UGA_Bot_KamikazeExplode::ActivateAbility(
 		Avatar->SetActorRotation(FRotator(0.0f, Delta2D.Rotation().Yaw, 0.0f));
 	}
 
-	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	if (bIs3DDive)
 	{
-		if (bIs3DDive)
+		if (UDroneFlightComponent* FlightComp = Avatar->FindComponentByClass<UDroneFlightComponent>())
 		{
-			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneStart, Avatar->GetActorLocation(), Avatar, 1.0f, 1.35f);
+			FlightComp->SetExternalFlightOverride(true, FMath::Max(DiveEndSpeed, DiveClimbSpeed) + 250.0f);
+			FlightComp->SetHoverAudioSuppressedForDive(true, false);
 		}
-		else
+		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
 		{
-			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::SpiderLeapAlarm, Avatar->GetActorLocation(), Avatar, 1.10f, FMath::FRandRange(0.96f, 1.06f));
+			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneDiveLock, Avatar->GetActorLocation(), Avatar, 1.25f, 1.0f);
+			AudioSub->TriggerThreatPriorityDuck(DiveClimbDurationSeconds + DiveApexHangSeconds + MaxAttackSeconds, 0.45f, 0.65f);
 		}
+
+		// 审计修正 #3：以玩家为基准反推 50°–65° 伏击制高点（无论 6m 还是 14m 触发，均落在玩家抬头可控扇区）
+		const FVector AvatarLoc = Avatar->GetActorLocation();
+		const FVector TargetChest = Target->GetActorLocation() + FVector(0.0f, 0.0f, 45.0f);
+		const float Dist2D = FVector::Dist2D(AvatarLoc, TargetChest);
+		FVector ToTarget2D = (TargetChest - AvatarLoc).GetSafeNormal2D();
+		if (ToTarget2D.IsNearlyZero())
+		{
+			ToTarget2D = Avatar->GetActorForwardVector().GetSafeNormal2D();
+		}
+
+		const float MinDeg = FMath::Clamp(FMath::Min(DiveApexElevationMinDeg, DiveApexElevationMaxDeg), 20.0f, 75.0f);
+		const float MaxDeg = FMath::Clamp(FMath::Max(DiveApexElevationMinDeg, DiveApexElevationMaxDeg), 20.0f, 75.0f);
+		const float ElevDeg = FMath::FRandRange(MinDeg, MaxDeg);
+		const float MinApexR = FMath::Min(DiveApexMinRadiusCm, DiveApexMaxRadiusCm);
+		const float MaxApexR = FMath::Max(DiveApexMinRadiusCm, DiveApexMaxRadiusCm);
+		const float MinApexH = FMath::Min(DiveMinApexHeightOffsetCm, DiveMaxApexHeightOffsetCm);
+		const float MaxApexH = FMath::Max(DiveMinApexHeightOffsetCm, DiveMaxApexHeightOffsetCm);
+		const float ApexRadius = FMath::Clamp(Dist2D * DiveApexDistanceRatio, MinApexR, MaxApexR);
+		const float DeltaZ = FMath::Clamp(ApexRadius * FMath::Tan(FMath::DegreesToRadians(ElevDeg)), MinApexH, MaxApexH);
+
+		DiveApexLocation = TargetChest - ToTarget2D * ApexRadius + FVector(0.0f, 0.0f, DeltaZ);
+
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(KamikazeApexTrace), false, Avatar);
+		Params.AddIgnoredActor(Target);
+		FHitResult WallHit;
+		if (World->LineTraceSingleByChannel(WallHit, AvatarLoc, DiveApexLocation, ECC_WorldStatic, Params))
+		{
+			DiveApexLocation = WallHit.ImpactPoint + WallHit.ImpactNormal * 95.0f;
+		}
+		FHitResult CeilHit;
+		if (World->LineTraceSingleByChannel(CeilHit, DiveApexLocation, DiveApexLocation + FVector(0.0f, 0.0f, DiveApexCeilingClearanceCm), ECC_WorldStatic, Params))
+		{
+			DiveApexLocation.Z = FMath::Min(DiveApexLocation.Z, CeilHit.ImpactPoint.Z - DiveApexCeilingClearanceCm);
+		}
+		FHitResult LosApexHit;
+		if (World->LineTraceSingleByChannel(LosApexHit, TargetChest, DiveApexLocation, ECC_WorldStatic, Params))
+		{
+			DiveApexLocation = LosApexHit.ImpactPoint + LosApexHit.ImpactNormal * 80.0f;
+		}
+	}
+	else if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	{
+		AudioSub->PlayGameplaySFX(EGASFeedbackEvent::SpiderLeapAlarm, Avatar->GetActorLocation(), Avatar, 1.15f, FMath::FRandRange(0.96f, 1.06f));
 	}
 
 	SetupWarningVisuals(Avatar);
@@ -249,11 +301,118 @@ void UGA_Bot_KamikazeExplode::ActivateAbility(
 		true
 	);
 
+	if (bIs3DDive)
+	{
+		World->GetTimerManager().SetTimer(
+			ClimbTimerHandle,
+			this,
+			&UGA_Bot_KamikazeExplode::TickClimbToApex,
+			0.03f,
+			true
+		);
+	}
+	else
+	{
+		World->GetTimerManager().SetTimer(
+			WarningTimerHandle,
+			this,
+			&UGA_Bot_KamikazeExplode::OnWarningFinished,
+			FMath::Max(0.05f, WarningSeconds),
+			false
+		);
+	}
+}
+
+void UGA_Bot_KamikazeExplode::TickClimbToApex()
+{
+	if (!IsActive() || bHasDetonated)
+	{
+		return;
+	}
+
+	AActor* Avatar = GetAvatarActorFromActorInfo();
+	UWorld* World = Avatar ? Avatar->GetWorld() : nullptr;
+	if (!Avatar || !World)
+	{
+		K2_EndAbility();
+		return;
+	}
+
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar); DoomChar && DoomChar->bIsDead)
+	{
+		K2_EndAbility();
+		return;
+	}
+
+	constexpr float StepDt = 0.03f;
+	ClimbElapsedSeconds += StepDt;
+
+	const FVector AvatarLoc = Avatar->GetActorLocation();
+	const FVector Delta = DiveApexLocation - AvatarLoc;
+	const float Dist = Delta.Size();
+
+	if (ACharacter* Char = Cast<ACharacter>(Avatar))
+	{
+		if (UCharacterMovementComponent* MoveComp = Char->GetCharacterMovement())
+		{
+			MoveComp->SetMovementMode(MOVE_Flying);
+			const float RemainingTime = FMath::Max(0.08f, DiveClimbDurationSeconds - ClimbElapsedSeconds);
+			const float MinClimbSpd = FMath::Min(900.0f, DiveClimbSpeed);
+			const float DesiredSpd = FMath::Clamp(Dist / RemainingTime, MinClimbSpd, DiveClimbSpeed);
+			const FVector DesiredVel = (Dist > 10.0f) ? ((Delta / Dist) * DesiredSpd) : FVector::ZeroVector;
+			MoveComp->Velocity = FMath::VInterpTo(MoveComp->Velocity, DesiredVel, StepDt, DiveClimbAccelInterpSpeed);
+		}
+	}
+
+	if (AActor* Target = LockedTarget.Get(); IsValid(Target))
+	{
+		const FVector Face2D = (Target->GetActorLocation() - AvatarLoc).GetSafeNormal2D();
+		if (!Face2D.IsNearlyZero())
+		{
+			Avatar->SetActorRotation(FRotator(0.0f, Face2D.Rotation().Yaw, 0.0f));
+		}
+	}
+
+	if (Dist <= DiveClimbArrivalRadiusCm || ClimbElapsedSeconds >= FMath::Max(0.15f, DiveClimbDurationSeconds))
+	{
+		World->GetTimerManager().ClearTimer(ClimbTimerHandle);
+		EnterApexHang();
+	}
+}
+
+void UGA_Bot_KamikazeExplode::EnterApexHang()
+{
+	if (!IsActive() || bHasDetonated)
+	{
+		return;
+	}
+	AActor* Avatar = GetAvatarActorFromActorInfo();
+	UWorld* World = Avatar ? Avatar->GetWorld() : nullptr;
+	if (!Avatar || !World)
+	{
+		K2_EndAbility();
+		return;
+	}
+
+	if (ACharacter* Char = Cast<ACharacter>(Avatar))
+	{
+		if (UCharacterMovementComponent* MoveComp = Char->GetCharacterMovement())
+		{
+			MoveComp->Velocity *= 0.15f;
+		}
+	}
+
+	if (DiveApexHangSeconds <= 0.01f)
+	{
+		OnWarningFinished();
+		return;
+	}
+
 	World->GetTimerManager().SetTimer(
-		WarningTimerHandle,
+		ApexHangTimerHandle,
 		this,
 		&UGA_Bot_KamikazeExplode::OnWarningFinished,
-		FMath::Max(0.05f, WarningSeconds),
+		DiveApexHangSeconds,
 		false
 	);
 }
@@ -299,16 +458,26 @@ void UGA_Bot_KamikazeExplode::OnWarningFinished()
 			if (UCharacterMovementComponent* MoveComp = Char->GetCharacterMovement())
 			{
 				MoveComp->SetMovementMode(MOVE_Flying);
-				MoveComp->Velocity = Dir3D * DiveSpeed;
+				MoveComp->MaxFlySpeed = FMath::Max(DiveEndSpeed, DiveClimbSpeed) + 250.0f;
+				MoveComp->BrakingDecelerationFlying = 0.0f;
+				MoveComp->Velocity = Dir3D * DiveStartSpeed;
 			}
 			Avatar->SetActorRotation(FRotator(0.0f, Dir3D.Rotation().Yaw, 0.0f));
+			DiveStartDistCm = FMath::Max(250.0f, FVector::Dist(AvatarLoc, TargetLoc));
+			DiveBeepAccumSec = 0.0f;
 			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
 			{
-				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneFlyby, AvatarLoc, Avatar, 1.15f, 1.10f);
+				AudioSub->StartManagedLoop(Avatar, EGASFeedbackEvent::DroneDiveRampLoop, KamikazeInternal::DiveRampLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.03f, 1.15f);
+				AudioSub->SetManagedLoopPitchAndVolume(Avatar, KamikazeInternal::DiveRampLoopKey, DiveRampPitchStart, 1.0f, 0.02f);
+				AudioSub->SetManagedLoopLowPassFilter(Avatar, KamikazeInternal::DiveRampLoopKey, 20000.0f);
 			}
 		}
 		else if (bUseBallisticLeap)
 		{
+			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+			{
+				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::SpiderJump, AvatarLoc, Avatar, 1.15f, FMath::FRandRange(0.95f, 1.08f));
+			}
 			const float Dist2D = FVector::Dist2D(AvatarLoc, TargetLoc);
 			if (Dist2D >= BallisticPointBlankDistCm)
 			{
@@ -363,6 +532,10 @@ void UGA_Bot_KamikazeExplode::OnWarningFinished()
 		}
 		else
 		{
+			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+			{
+				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::SpiderJump, AvatarLoc, Avatar, 1.10f, FMath::FRandRange(0.95f, 1.08f));
+			}
 			FVector Dir2D(TargetLoc.X - AvatarLoc.X, TargetLoc.Y - AvatarLoc.Y, 0.0f);
 			Dir2D = Dir2D.GetSafeNormal2D();
 			if (Dir2D.IsNearlyZero())
@@ -439,8 +612,33 @@ void UGA_Bot_KamikazeExplode::TickDiveAndProximity()
 					}
 				}
 
-				MoveComp->Velocity = CurDir * DiveSpeed;
+				const float CurDist = IsValid(Target) ? FVector::Dist(AvatarLoc, Target->GetActorLocation() + FVector(0.0f, 0.0f, 45.0f)) : DiveStartDistCm;
+				const float TimeAlpha = AttackElapsedSeconds / FMath::Max(0.2f, ActiveMaxAttackSeconds);
+				const float DistAlpha = 1.0f - FMath::Clamp(CurDist / FMath::Max(200.0f, DiveStartDistCm), 0.0f, 1.0f);
+				const float Progress = FMath::Clamp(FMath::Max(TimeAlpha, DistAlpha), 0.0f, 1.0f);
+				const float CurDiveSpeed = FMath::Lerp(DiveStartSpeed, DiveEndSpeed, FMath::Pow(Progress, FMath::Max(0.5f, DiveAccelExponent)));
+
+				MoveComp->MaxFlySpeed = FMath::Max(MoveComp->MaxFlySpeed, CurDiveSpeed + 200.0f);
+				MoveComp->Velocity = CurDir * CurDiveSpeed;
 				Avatar->SetActorRotation(FRotator(0.0f, CurDir.Rotation().Yaw, 0.0f));
+
+				// 三段式第 2 段：末端加速攀升音高飙升 (1.0->2.05) + 急促蜂鸣 pulse
+				if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+				{
+					const float RampPitch = FMath::Lerp(DiveRampPitchStart, DiveRampPitchEnd, Progress);
+					const float RampVol = FMath::Lerp(1.0f, 1.45f, Progress);
+					AudioSub->SetManagedLoopPitchAndVolume(Avatar, KamikazeInternal::DiveRampLoopKey, RampPitch, RampVol, 0.02f);
+					AudioSub->SetManagedLoopLowPassFilter(Avatar, KamikazeInternal::DiveRampLoopKey, 20000.0f);
+
+					DiveBeepAccumSec += StepDt;
+					const float BeepInterval = FMath::Lerp(DiveBeepIntervalStart, DiveBeepIntervalEnd, Progress);
+					if (DiveBeepAccumSec >= BeepInterval)
+					{
+						DiveBeepAccumSec = 0.0f;
+						const float BeepPitch = FMath::Lerp(1.0f, 1.58f, Progress);
+						AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneDiveBeep, AvatarLoc, Avatar, 1.15f, BeepPitch);
+					}
+				}
 
 				// 前向 40cm 球形碰撞预判，撞墙或撞玩家立刻引爆
 				FHitResult Hit;
@@ -508,14 +706,70 @@ void UGA_Bot_KamikazeExplode::DetonateAndSelfDestruct()
 	{
 		World->GetTimerManager().ClearTimer(WarningVisualTimerHandle);
 		World->GetTimerManager().ClearTimer(WarningTimerHandle);
+		World->GetTimerManager().ClearTimer(ClimbTimerHandle);
+		World->GetTimerManager().ClearTimer(ApexHangTimerHandle);
 		World->GetTimerManager().ClearTimer(AttackTickTimerHandle);
 	}
 
 	RestoreWarningVisuals(Avatar);
 
+	// 审计修正 #2：进入 30ms 真空截断瞬间立刻关闭胶囊碰撞，严防挨枪触发 HitReact 吞爆炸/变哑巴怪
+	if (bIs3DDive && Avatar && World && PreDetonationCutoutSeconds > 0.005f)
+	{
+		if (ACharacter* Char = Cast<ACharacter>(Avatar))
+		{
+			if (UCapsuleComponent* Cap = Char->GetCapsuleComponent())
+			{
+				Cap->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			}
+			if (UCharacterMovementComponent* MoveComp = Char->GetCharacterMovement())
+			{
+				MoveComp->StopMovementImmediately();
+			}
+		}
+		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+		{
+			AudioSub->StopManagedLoop(Avatar, KamikazeInternal::DiveRampLoopKey, 0.0f);
+		}
+		if (UDroneFlightComponent* FlightComp = Avatar->FindComponentByClass<UDroneFlightComponent>())
+		{
+			FlightComp->SetHoverAudioSuppressedForDive(true, true);
+		}
+		World->GetTimerManager().SetTimer(
+			DetonationCutoutTimerHandle,
+			this,
+			&UGA_Bot_KamikazeExplode::ExecuteFinalDetonation,
+			PreDetonationCutoutSeconds,
+			false
+		);
+		return;
+	}
+
+	ExecuteFinalDetonation();
+}
+
+void UGA_Bot_KamikazeExplode::ExecuteFinalDetonation()
+{
+	if (bFinalDetonationExecuted)
+	{
+		return;
+	}
+	bFinalDetonationExecuted = true;
+
+	AActor* Avatar = GetAvatarActorFromActorInfo();
+	UWorld* World = Avatar ? Avatar->GetWorld() : nullptr;
+
 	if (Avatar && World)
 	{
 		const FVector Center = Avatar->GetActorLocation();
+		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+		{
+			AudioSub->StopManagedLoop(Avatar, KamikazeInternal::DiveRampLoopKey, 0.0f);
+			if (bIs3DDive)
+			{
+				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneDeathExplode, Center, Avatar, 1.35f, FMath::FRandRange(0.95f, 1.05f));
+			}
+		}
 		UNiagaraSystem* VFX = ExplosionVFX.Get();
 		if (!VFX)
 		{
@@ -598,7 +852,33 @@ void UGA_Bot_KamikazeExplode::EndAbility(
 	{
 		World->GetTimerManager().ClearTimer(WarningVisualTimerHandle);
 		World->GetTimerManager().ClearTimer(WarningTimerHandle);
+		World->GetTimerManager().ClearTimer(ClimbTimerHandle);
+		World->GetTimerManager().ClearTimer(ApexHangTimerHandle);
 		World->GetTimerManager().ClearTimer(AttackTickTimerHandle);
+		World->GetTimerManager().ClearTimer(DetonationCutoutTimerHandle);
+		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+		{
+			AudioSub->StopManagedLoop(Avatar, KamikazeInternal::DiveRampLoopKey, 0.02f);
+		}
+	}
+
+	// 兜底：若在 30ms 截断窗口期被意外 Cancel，未死则补触发爆炸避免永久静音哑巴怪
+	if (bHasDetonated && !bFinalDetonationExecuted && Avatar)
+	{
+		const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar);
+		if (!DoomChar || !DoomChar->bIsDead)
+		{
+			ExecuteFinalDetonation();
+		}
+	}
+
+	if (!bHasDetonated && bIs3DDive && Avatar)
+	{
+		if (UDroneFlightComponent* FlightComp = Avatar->FindComponentByClass<UDroneFlightComponent>())
+		{
+			FlightComp->SetExternalFlightOverride(false);
+			FlightComp->SetHoverAudioSuppressedForDive(false, false);
+		}
 	}
 
 	if (ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar))

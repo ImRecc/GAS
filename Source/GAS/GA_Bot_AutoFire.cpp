@@ -63,7 +63,7 @@ AActor* UGA_Bot_AutoFire::ResolveHostileTarget(AActor* Avatar) const
 			}
 		}
 	}
-	return UFPSAnimFunctionLibrary::CFLF_FindNearestHostileTarget(Avatar, 3200.0f, true);
+	return UFPSAnimFunctionLibrary::CFLF_FindNearestHostileTarget(Avatar, 4200.0f, true);
 }
 
 void UGA_Bot_AutoFire::ActivateAbility(
@@ -228,7 +228,7 @@ void UGA_Bot_AutoFire::TickAutoFireShot()
 		}
 	}
 
-	const FVector LeadLoc = UFPSAnimFunctionLibrary::CFLF_ComputeLeadAimLocation(MuzzleLoc, Target, ProjectileSpeed, LeadFactor, 0.40f);
+	const FVector LeadLoc = UFPSAnimFunctionLibrary::CFLF_ComputeLeadAimLocation(MuzzleLoc, Target, ProjectileSpeed, LeadFactor, MaxLeadTimeSec);
 	FRotator AimRot = (LeadLoc - MuzzleLoc).Rotation();
 	if (ShotsFired < WarningShotsCount)
 	{

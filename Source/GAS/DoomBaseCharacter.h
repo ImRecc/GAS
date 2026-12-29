@@ -12,6 +12,7 @@ class UCameraComponent;
 class UCameraShakeBase;
 class UDoomAttributeSet;
 class UGameplayAbility;
+class UNavigationQueryFilter;
 class UNiagaraComponent;
 class UStaticMeshComponent;
 class URainNightProfileData;
@@ -58,13 +59,41 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "GAS|Movement")
 	void ExecuteBallisticArcLaunch(FVector LaunchVelocity, float ExpectedDurationSeconds = 0.8f);
 
-	/** 恢复抛物线起跳前保存的空中阻尼与摩擦参数 */
+	/** 在闭式抛物线求解前临时覆写重力倍率（如 1.6g 干脆跳帮弧线），结束后由 RestoreBallisticMovementParams 统一复原 */
+	UFUNCTION(BlueprintCallable, Category = "GAS|Movement")
+	void BeginBallisticGravityOverride(float NewGravityScale);
+
+	/** 恢复抛物线起跳前保存的空中阻尼、摩擦与重力参数 */
 	UFUNCTION(BlueprintCallable, Category = "GAS|Movement")
 	void RestoreBallisticMovementParams();
+
+	/** 查询最近一次着陆的世界时间戳（秒），用于避免 SmartNavLink 与 Landed() 重复播落地音 */
+	UFUNCTION(BlueprintPure, Category = "GAS|Movement")
+	double GetLastLandedWorldTime() const { return LastLandedWorldTime; }
 
 	/** 查询当前是否正处于无摩擦抛物线跃迁中（供 AI 禁空开火锁校验） */
 	UFUNCTION(BlueprintPure, Category = "GAS|Movement")
 	bool IsInBallisticArc() const { return bIsInBallisticArc; }
+
+	// =========================================================================
+	// AI 寻路过滤器与动量助跑配置（Ground Bots）
+	// =========================================================================
+
+	/** 该兵种默认的寻路代价过滤器（Possess / BeginPlay 时自动写入 AIController::DefaultNavigationFilterClass） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AI|Navigation")
+	TSubclassOf<UNavigationQueryFilter> BotNavFilterClass;
+
+	/** 是否为地面 Bot 开启加速度寻路与收窄末段制动距离，支撑全速冲过 SmartNavLink 助跑起跳 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AI|Navigation")
+	bool bEnableRunningLeapNavigation = true;
+
+	/** 开启加速度寻路时的固定末段制动距离（cm） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AI|Navigation", meta = (ClampMin = "20.0", EditCondition = "bEnableRunningLeapNavigation"))
+	float RunningLeapFixedBrakingDistCm = 85.0f;
+
+	/** 将 BotNavFilterClass 与 Running Leap 移动参数应用到当前 AIController / CMC */
+	UFUNCTION(BlueprintCallable, Category = "AI|Navigation")
+	void ApplyBotNavigationSettings(AController* TargetController = nullptr);
 
 	/** 单格冲刺充能所需时长（秒），默认 1.4s（对齐 Doom Eternal 节奏） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Dash", meta = (ClampMin = "0.1", UIMin = "0.1"))
@@ -74,9 +103,21 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep")
 	bool bEnableAutoFootsteps = true;
 
-	/** 是否仅对玩家控制角色启用自动距离脚步声（杂兵/AI 建议关闭以免同屏噪杂） */
+	/** 是否仅对玩家控制角色启用自动距离脚步声（默认 false：地面人形 Bot 同样播放脚步，无人机与蜘蛛各自关闭） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep")
-	bool bAutoFootstepsPlayerOnly = true;
+	bool bAutoFootstepsPlayerOnly = false;
+
+	/** 非玩家 Bot 脚步音量倍率 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep", meta = (ClampMin = "0.0", ClampMax = "2.5"))
+	float BotFootstepVolumeScale = 0.95f;
+
+	/** 非玩家 Bot 脚步音高倍率（重装 GRIM 可压低至 0.72 突出沉重感） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep", meta = (ClampMin = "0.4", ClampMax = "2.0"))
+	float BotFootstepPitchScale = 1.0f;
+
+	/** 非玩家 Bot 自动脚步距玩家的最大触发距离（cm，超距跳过省性能与并发槽位） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep", meta = (ClampMin = "300.0"))
+	float BotFootstepMaxAudibleDistCm = 2200.0f;
 
 	/** 每一步之间的地面移动步幅（厘米）；值越小步频越密 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GAS|Audio|Footstep", meta = (ClampMin = "40.0", UIMin = "80.0", UIMax = "500.0"))
@@ -239,10 +280,12 @@ protected:
 	/** 充能周期到达的处理函数 */
 	void HandleDashRechargeTick();
 
-	/** 抛物线起跳期间暂存原始空中制动参数，防止 AI 空中无输入时减速跌落 */
+	/** 抛物线起跳期间暂存原始空中制动与重力参数，防止 AI 空中无输入时减速跌落 */
 	bool bIsInBallisticArc = false;
 	float SavedBrakingDecelFalling = 0.0f;
 	float SavedFallingLateralFriction = 0.0f;
+	float SavedGravityScale = 1.0f;
+	bool bHasSavedGravityScale = false;
 	FTimerHandle BallisticArcRestoreTimerHandle;
 
 	/** 自动脚步累计移动距离（厘米） */

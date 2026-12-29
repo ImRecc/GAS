@@ -58,7 +58,16 @@ enum class EGASFeedbackEvent : uint8
 	SniperFire			UMETA(DisplayName = "Sniper Supersonic Fire (3D 狙击破空击发)"),
 	DroneServoPulse		UMETA(DisplayName = "Drone Servo Pulse (3D 急变向姿态伺服脉冲)"),
 	BotAutoFire			UMETA(DisplayName = "Bot Auto Fire (3D 敌怪全自动点射)"),
-	SpiderLeapAlarm		UMETA(DisplayName = "Spider Leap Alarm (3D 蜘蛛高抛自爆警报)")
+	SpiderLeapAlarm		UMETA(DisplayName = "Spider Leap Alarm (3D 蜘蛛高抛自爆警报)"),
+	SpiderCrawlLoop		UMETA(DisplayName = "Spider Crawl Loop (3D 蜘蛛爬行循环)"),
+	SpiderJump			UMETA(DisplayName = "Spider Jump (3D 蜘蛛起跳弹射)"),
+	DroneDiveLock		UMETA(DisplayName = "Drone Dive Lock (3D 自爆锁定起转)"),
+	DroneDiveRampLoop	UMETA(DisplayName = "Drone Dive Ramp Loop (3D 俯冲加速攀升循环)"),
+	DroneDiveBeep		UMETA(DisplayName = "Drone Dive Beep (3D 俯冲急促脉冲)"),
+	BotBark_SpotPlayer	UMETA(DisplayName = "Bot Bark - Spot Player (3D 遇敌发现语音)"),
+	BotBark_AllyDown	UMETA(DisplayName = "Bot Bark - Ally Down (3D 队友阵亡语音)"),
+	BotBark_SniperLock	UMETA(DisplayName = "Bot Bark - Sniper Lock (3D 狙击锁定语音)"),
+	BotBark_FlankOrDeploy UMETA(DisplayName = "Bot Bark - Flank or Deploy (3D 包抄/架设语音)")
 };
 
 /**

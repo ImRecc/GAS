@@ -1169,7 +1169,7 @@ bool UGASAudioSubsystem::DetectSurfaceBelowActor(const AActor* Actor, FHitResult
 	return true;
 }
 
-bool UGASAudioSubsystem::TriggerActorFootstep(AActor* StepActor, const float VolumeScale)
+bool UGASAudioSubsystem::TriggerActorFootstep(AActor* StepActor, const float VolumeScale, const float PitchScale)
 {
 	FHitResult Hit;
 	EPhysicalSurface Surface = EPhysicalSurface::SurfaceType_Default;
@@ -1184,7 +1184,8 @@ bool UGASAudioSubsystem::TriggerActorFootstep(AActor* StepActor, const float Vol
 		Hit.ImpactPoint,
 		Hit.ImpactNormal,
 		StepActor,
-		VolumeScale
+		VolumeScale,
+		PitchScale
 	);
 }
 
@@ -1465,19 +1466,20 @@ bool UGASAudioSubsystem::StartManagedLoop(
 		const float MinP = FMath::Min(Entry.PitchMin, Entry.PitchMax);
 		const float MaxP = FMath::Max(Entry.PitchMin, Entry.PitchMax);
 		const float Pitch = FMath::Clamp(FMath::FRandRange(MinP, MaxP), 0.2f, 3.0f);
-		const float InitialVol = (FadeInSeconds > KINDA_SMALL_NUMBER) ? 0.01f : Vol;
 
+		// 关键修复：SpawnSound 的 VolumeMultiplier 始终保持 1.0f，且 bAutoDestroy=false，
+		// 统一由 AdjustVolume 控制动态增益（彻底根除旧代码传 InitialVol=0.01f 导致的永久 -40dB 乘法锁死！）
 		if (Entry.bIs2D || !AttachTarget)
 		{
 			SpawnedAudio = UGameplayStatics::SpawnSound2D(
 				World,
 				ChosenSound,
-				InitialVol,
+				1.0f,
 				Pitch,
 				0.0f,
 				Entry.ConcurrencyOverride,
 				false,
-				true
+				false
 			);
 		}
 		else
@@ -1489,18 +1491,26 @@ bool UGASAudioSubsystem::StartManagedLoop(
 				FVector::ZeroVector,
 				EAttachLocation::KeepRelativeOffset,
 				true,
-				InitialVol,
+				1.0f,
 				Pitch,
 				0.0f,
 				Entry.AttenuationOverride,
 				Entry.ConcurrencyOverride,
-				true
+				false
 			);
 		}
 
-		if (SpawnedAudio && FadeInSeconds > KINDA_SMALL_NUMBER)
+		if (SpawnedAudio)
 		{
-			SpawnedAudio->AdjustVolume(FadeInSeconds, Vol);
+			if (FadeInSeconds > KINDA_SMALL_NUMBER)
+			{
+				SpawnedAudio->AdjustVolume(0.0f, MinActiveAudioVolume);
+				SpawnedAudio->AdjustVolume(FadeInSeconds, FMath::Max(MinActiveAudioVolume, Vol));
+			}
+			else
+			{
+				SpawnedAudio->AdjustVolume(0.0f, FMath::Max(MinActiveAudioVolume, Vol));
+			}
 		}
 	}
 
@@ -1700,14 +1710,8 @@ bool UGASAudioSubsystem::SetManagedLoopPitchAndVolume(
 		}
 		Inst.AudioComp->SetPitchMultiplier(ClampedPitch);
 		const float TargetVol = FMath::Clamp(Inst.BaseVolume * VolumeMultiplier, 0.0f, 4.0f);
-		if (VolumeFadeSeconds > KINDA_SMALL_NUMBER)
-		{
-			Inst.AudioComp->AdjustVolume(VolumeFadeSeconds, FMath::Max(MinActiveAudioVolume, TargetVol));
-		}
-		else
-		{
-			Inst.AudioComp->SetVolumeMultiplier(TargetVol);
-		}
+		// 统一走 AdjustVolume（VolumeMultiplier 保持 1.0f 基准）
+		Inst.AudioComp->AdjustVolume(FMath::Max(0.0f, VolumeFadeSeconds), FMath::Max(MinActiveAudioVolume, TargetVol));
 		return true;
 	}
 	return false;

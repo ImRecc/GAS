@@ -50,10 +50,13 @@ public:
 	int32 WarningShotsCount = 2;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AutoFire|Ballistics", meta = (ClampMin = "0.0"))
-	float WarningOffsetYawDeg = 5.5f;
+	float WarningOffsetYawDeg = 4.5f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AutoFire|Ballistics", meta = (ClampMin = "0.0"))
-	float SpreadHalfAngleDeg = 2.2f;
+	float SpreadHalfAngleDeg = 1.8f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AutoFire|Ballistics", meta = (ClampMin = "0.0"))
+	float MaxLeadTimeSec = 0.45f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AutoFire|Movement", meta = (ClampMin = "0.1", ClampMax = "1.0"))
 	float StrafeSpeedScale = 0.45f;

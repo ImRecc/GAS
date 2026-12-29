@@ -1,7 +1,10 @@
 #include "DoomBaseCharacter.h"
 #include "AbilitySystemComponent.h"
+#include "AIController.h"
 #include "DoomAttributeSet.h"
+#include "DroneFlightComponent.h"
 #include "GASAudioSubsystem.h"
+#include "NavFilters/NavigationQueryFilter.h"
 #include "AbilitySystemBlueprintLibrary.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
 #include "NiagaraComponent.h"
@@ -13,6 +16,7 @@
 #include "Camera/CameraShakeBase.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "Kismet/GameplayStatics.h"
 #include "Engine/CollisionProfile.h"
 #include "Engine/StaticMesh.h"
 #include "Materials/MaterialInterface.h"
@@ -83,6 +87,8 @@ void ADoomBaseCharacter::PossessedBy(AController* NewController)
 			AbilitySystemComponent->GiveAbility(FGameplayAbilitySpec(DefaultAttackAbility, 1, INDEX_NONE, this));
 		}
 	}
+
+	ApplyBotNavigationSettings(NewController);
 }
 
 void ADoomBaseCharacter::BeginPlay()
@@ -98,7 +104,41 @@ void ADoomBaseCharacter::BeginPlay()
 		AbilitySystemComponent->GiveAbility(FGameplayAbilitySpec(DefaultAttackAbility, 1, INDEX_NONE, this));
 	}
 
+	ApplyBotNavigationSettings(GetController());
 	RefreshAtmosphereVFX();
+}
+
+void ADoomBaseCharacter::ApplyBotNavigationSettings(AController* TargetController)
+{
+	if (IsPlayerControlled())
+	{
+		return;
+	}
+
+	AController* EffectiveController = TargetController ? TargetController : GetController();
+	if (AAIController* AIC = Cast<AAIController>(EffectiveController))
+	{
+		if (BotNavFilterClass)
+		{
+			if (FClassProperty* FilterProp = FindFProperty<FClassProperty>(AAIController::StaticClass(), TEXT("DefaultNavigationFilterClass")))
+			{
+				FilterProp->SetPropertyValue_InContainer(AIC, BotNavFilterClass.Get());
+			}
+		}
+	}
+
+	if (bEnableRunningLeapNavigation && !FindComponentByClass<UDroneFlightComponent>())
+	{
+		if (UCharacterMovementComponent* CMC = GetCharacterMovement())
+		{
+			if (FNavMovementProperties* NavProps = CMC->GetNavMovementProperties())
+			{
+				NavProps->bUseAccelerationForPaths = true;
+				NavProps->bUseFixedBrakingDistanceForPaths = true;
+				NavProps->FixedPathBrakingDistance = FMath::Max(20.0f, RunningLeapFixedBrakingDistCm);
+			}
+		}
+	}
 }
 
 void ADoomBaseCharacter::Tick(float DeltaTime)
@@ -284,6 +324,23 @@ void ADoomBaseCharacter::Tick(float DeltaTime)
 		return;
 	}
 
+	const bool bIsPlayer = IsPlayerControlled();
+	if (!bIsPlayer)
+	{
+		if (const UWorld* World = GetWorld())
+		{
+			if (const APawn* PlayerPawn = UGameplayStatics::GetPlayerPawn(World, 0))
+			{
+				const float MaxDistSq = FMath::Square(FMath::Max(300.0f, BotFootstepMaxAudibleDistCm));
+				if (FVector::DistSquared(GetActorLocation(), PlayerPawn->GetActorLocation()) > MaxDistSq)
+				{
+					AccumulatedFootstepDistanceCm = 0.0f;
+					return;
+				}
+			}
+		}
+	}
+
 	const float SafeStride = FMath::Max(FootstepStrideDistanceCm, 40.0f);
 	AccumulatedFootstepDistanceCm += HorizSpeed * DeltaTime;
 	if (AccumulatedFootstepDistanceCm >= SafeStride)
@@ -291,7 +348,9 @@ void ADoomBaseCharacter::Tick(float DeltaTime)
 		AccumulatedFootstepDistanceCm = FMath::Fmod(AccumulatedFootstepDistanceCm, SafeStride);
 		if (AudioSub)
 		{
-			AudioSub->TriggerActorFootstep(this, bIsCrouched ? 0.45f : 1.0f);
+			const float Vol = bIsPlayer ? (bIsCrouched ? 0.45f : 1.0f) : BotFootstepVolumeScale;
+			const float Pitch = bIsPlayer ? 1.0f : BotFootstepPitchScale;
+			AudioSub->TriggerActorFootstep(this, Vol, Pitch);
 		}
 	}
 }
@@ -490,6 +549,23 @@ void ADoomBaseCharacter::ExecuteBallisticArcLaunch(FVector LaunchVelocity, float
 	}
 }
 
+void ADoomBaseCharacter::BeginBallisticGravityOverride(float NewGravityScale)
+{
+	if (NewGravityScale <= 0.05f)
+	{
+		return;
+	}
+	if (UCharacterMovementComponent* CMC = GetCharacterMovement())
+	{
+		if (!bHasSavedGravityScale)
+		{
+			SavedGravityScale = CMC->GravityScale;
+			bHasSavedGravityScale = true;
+		}
+		CMC->GravityScale = NewGravityScale;
+	}
+}
+
 void ADoomBaseCharacter::RestoreBallisticMovementParams()
 {
 	if (UWorld* World = GetWorld())
@@ -497,12 +573,22 @@ void ADoomBaseCharacter::RestoreBallisticMovementParams()
 		World->GetTimerManager().ClearTimer(BallisticArcRestoreTimerHandle);
 	}
 
+	UCharacterMovementComponent* CMC = GetCharacterMovement();
+	if (bHasSavedGravityScale)
+	{
+		if (CMC)
+		{
+			CMC->GravityScale = SavedGravityScale;
+		}
+		bHasSavedGravityScale = false;
+	}
+
 	if (!bIsInBallisticArc)
 	{
 		return;
 	}
 
-	if (UCharacterMovementComponent* CMC = GetCharacterMovement())
+	if (CMC)
 	{
 		CMC->BrakingDecelerationFalling = SavedBrakingDecelFalling;
 		CMC->FallingLateralFriction = SavedFallingLateralFriction;
