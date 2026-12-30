@@ -101,7 +101,7 @@ namespace BotEQSInternal
 								AcceptanceRadius,
 								true,  // bStopOnOverlap
 								true,  // bUsePathfinding
-								false, // bProjectDestinationToNavigation
+								true,  // bProjectDestinationToNavigation
 								true,  // bCanStrafe
 								AIC->GetDefaultNavigationFilterClass(),
 								true   // bAllowPartialPath
@@ -125,6 +125,18 @@ namespace BotEQSInternal
 					{
 						// 无人机主/副 EQS 均无结果时自动切环绕兜底，绝不空中罚站
 						FlightComp->BeginFallbackOrbit(AIC->GetFocusActor());
+					}
+					else
+					{
+						// 地面 Bot 主/副 EQS 均空结果：退还冷却并执行安全侧移兜底，杜绝静默原地罚站！
+						if (UEnemyCombatDirector* Director = BotPawn->GetWorld() ? BotPawn->GetWorld()->GetSubsystem<UEnemyCombatDirector>() : nullptr)
+						{
+							Director->RefundEQSCooldown(BotPawn);
+						}
+						if (AActor* Focus = AIC->GetFocusActor(); IsValid(Focus))
+						{
+							UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(AIC, Focus, 240.0f, 0.8f);
+						}
 					}
 				})
 		);
@@ -157,8 +169,21 @@ void UBotEQSContext_Target::ProvideContext(FEnvQueryInstance& QueryInstance, FEn
 	if (AIC)
 	{
 		AActor* FocusActor = AIC->GetFocusActor();
-		// 防自指保护：确保 FocusActor 有效且不是发起者自身
-		if (IsValid(FocusActor) && FocusActor != QuerierActor)
+		// 防自指与防鞭尸保护：确保 FocusActor 有效、非自身且尚未死亡
+		bool bFocusDead = false;
+		if (const ADoomBaseCharacter* FocusDoom = Cast<ADoomBaseCharacter>(FocusActor))
+		{
+			bFocusDead = FocusDoom->bIsDead;
+		}
+		if (!bFocusDead && IsValid(FocusActor))
+		{
+			if (const UAbilitySystemComponent* FocusASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(FocusActor))
+			{
+				const FGameplayTag DeadTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"), false);
+				bFocusDead = DeadTag.IsValid() && FocusASC->HasMatchingGameplayTag(DeadTag);
+			}
+		}
+		if (IsValid(FocusActor) && FocusActor != QuerierActor && !bFocusDead)
 		{
 			TargetActor = FocusActor;
 		}
@@ -344,6 +369,17 @@ bool UBotEQSBlueprintLibrary::CFLF_ShouldCoverBotPeek(
 		return false;
 	}
 
+	if (const UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotActor))
+	{
+		static const FGameplayTag PostShotCoverTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.PostShotCover"), false);
+		static const FGameplayTag SniperKitingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.SniperKiting"), false);
+		if ((PostShotCoverTag.IsValid() && ASC->HasMatchingGameplayTag(PostShotCoverTag))
+			|| (SniperKitingTag.IsValid() && ASC->HasMatchingGameplayTag(SniperKitingTag)))
+		{
+			return false;
+		}
+	}
+
 	UWorld* World = BotActor->GetWorld();
 	if (!World)
 	{
@@ -359,9 +395,13 @@ bool UBotEQSBlueprintLibrary::CFLF_ShouldCoverBotPeek(
 		}
 	}
 
-	// 2. 检查招式表中是否至少有 1 招冷却已转好（刚打完进入冷却时主动缩回掩体）
+	// 2. 检查与 TokenType 匹配的招式中是否至少有 1 招冷却已转好（避免近战应急技欺骗狙击探头！）
 	for (const FEnemyMoveRule& Rule : MovesetData->Moves)
 	{
+		if (TokenType != EEnemyTokenType::None && Rule.TokenType != TokenType)
+		{
+			continue;
+		}
 		if (Rule.CooldownSeconds <= 0.0f || !Rule.MoveTag.IsValid())
 		{
 			return true;

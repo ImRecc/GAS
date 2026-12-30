@@ -3,10 +3,13 @@
 #include "GA_Bot_DroneHarasserFire.h"
 
 #include "AIController.h"
+#include "AbilitySystemComponent.h"
+#include "DoomBaseCharacter.h"
 #include "DroneFlightComponent.h"
 #include "Engine/World.h"
 #include "FPSAnimFunctionLibrary.h"
-#include "GASAudioSubsystem.h"
+#include "CombatEventBusSubsystem.h"
+#include "GASCoreAssetSettings.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/ProjectileMovementComponent.h"
 #include "TimerManager.h"
@@ -125,6 +128,22 @@ void UGA_Bot_DroneHarasserFire::OnTelegraphFinished()
 		K2_EndAbility();
 		return;
 	}
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar); DoomChar && DoomChar->bIsDead)
+	{
+		K2_EndAbility();
+		return;
+	}
+	if (const UAbilitySystemComponent* ASC = GetAbilitySystemComponentFromActorInfo())
+	{
+		static const FGameplayTag DeadTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"), false);
+		static const FGameplayTag StaggerTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+		if ((DeadTag.IsValid() && ASC->HasMatchingGameplayTag(DeadTag))
+			|| (StaggerTag.IsValid() && ASC->HasMatchingGameplayTag(StaggerTag)))
+		{
+			K2_EndAbility();
+			return;
+		}
+	}
 
 	FireSingleRound();
 	if (IsActive() && RoundsFired < TotalRounds)
@@ -163,6 +182,24 @@ void UGA_Bot_DroneHarasserFire::FireSingleRound()
 		K2_EndAbility();
 		return;
 	}
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar); DoomChar && DoomChar->bIsDead)
+	{
+		World->GetTimerManager().ClearTimer(BurstTimerHandle);
+		K2_EndAbility();
+		return;
+	}
+	if (const UAbilitySystemComponent* ASC = GetAbilitySystemComponentFromActorInfo())
+	{
+		static const FGameplayTag DeadTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"), false);
+		static const FGameplayTag StaggerTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+		if ((DeadTag.IsValid() && ASC->HasMatchingGameplayTag(DeadTag))
+			|| (StaggerTag.IsValid() && ASC->HasMatchingGameplayTag(StaggerTag)))
+		{
+			World->GetTimerManager().ClearTimer(BurstTimerHandle);
+			K2_EndAbility();
+			return;
+		}
+	}
 
 	AActor* Target = LockedTarget.Get();
 	if (!IsValid(Target))
@@ -180,7 +217,10 @@ void UGA_Bot_DroneHarasserFire::FireSingleRound()
 	TSubclassOf<AActor> ProjCls = ProjectileClass;
 	if (!ProjCls)
 	{
-		ProjCls = LoadClass<AActor>(nullptr, TEXT("/Game/bps/gameplayEffect-Ability/equipmentSys/props/projectile/BPA_projectile_GruntPlasma.BPA_projectile_GruntPlasma_C"));
+		if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+		{
+			ProjCls = CoreAssets->DefaultEnemyPlasmaProjectileClass.LoadSynchronous();
+		}
 	}
 	if (!ProjCls)
 	{
@@ -209,9 +249,9 @@ void UGA_Bot_DroneHarasserFire::FireSingleRound()
 		}
 	}
 
-	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 	{
-		AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneFire, MuzzleLoc, Avatar, 1.05f, FMath::FRandRange(0.98f, 1.12f));
+		EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::DroneFire, MuzzleLoc, Avatar, 1.05f, FMath::FRandRange(0.98f, 1.12f));
 	}
 
 	UFPSAnimFunctionLibrary::CFLF_SpawnImpactFlash(

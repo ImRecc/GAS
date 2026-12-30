@@ -383,6 +383,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "GAS Audio|Feedback")
 	void TriggerThreatPriorityDuck(float HoldSeconds = 0.85f, float MusicDuckMult = 0.35f, float PlayerSFXVolumeScale = 0.55f);
 
+	/** 立即清除威胁优先级压低与音乐闪避状态（供软重生/关卡重启调用） */
+	UFUNCTION(BlueprintCallable, Category = "GAS Audio|Feedback")
+	void ClearThreatPriorityDuck();
+
 	/** 获取并缓存 DefaultFeedbackLibrary 资产 */
 	UFUNCTION(BlueprintPure, Category = "GAS Audio|Feedback")
 	UGASFeedbackLibraryData* GetFeedbackLibrary() const;
@@ -437,9 +441,41 @@ public:
 		FName LoopKey,
 		float CutoffHz = 20000.0f);
 
+	/** 向活跃托管循环（如 MetaSound MSS_DroneHover）写入连续浮点输入参数 */
+	UFUNCTION(BlueprintCallable, Category = "GAS Audio|Feedback|Loop")
+	bool SetManagedLoopFloatParameter(
+		AActor* OwnerActor,
+		FName LoopKey,
+		FName ParamName,
+		float Value);
+
+	/** 查询指定活跃托管循环底层资产是否为 MetaSoundSource */
+	UFUNCTION(BlueprintPure, Category = "GAS Audio|Feedback|Loop")
+	bool IsManagedLoopMetaSound(
+		AActor* OwnerActor,
+		FName LoopKey) const;
+
 private:
 	UFUNCTION()
 	void HandleLoopOwnerDestroyed(AActor* DestroyedActor);
+	UFUNCTION()
+	void HandleCombatBarkRequested(AActor* SpeakerActor, EGASFeedbackEvent BarkEvent, float VolumeScale);
+	UFUNCTION()
+	void HandleBusActorDied(AActor* DeadActor, AActor* KillerActor);
+	UFUNCTION()
+	void HandleBusPlayerLowHealthChanged(bool bIsLowHealth);
+	UFUNCTION()
+	void HandleBusCombatHitOccurred(AActor* InstigatorActor, AActor* VictimActor, bool bIsWeakspot, float EffectiveDamage, bool bVictimDiedNow, FVector HitLocation, FVector HitNormal, EPhysicalSurface VictimSurface);
+	UFUNCTION()
+	void HandleBusGameplaySFXRequested(EGASFeedbackEvent EventType, FVector Location, AActor* ContextActor, float VolumeScale, float PitchScale);
+	UFUNCTION()
+	void HandleBusSurfaceFeedbackRequested(EGASFeedbackEvent EventType, EPhysicalSurface SurfaceType, FVector Location, FVector Normal, AActor* ContextActor, float VolumeScale, float PitchScale, USceneComponent* AttachedTo);
+	UFUNCTION()
+	void HandleBusManagedLoopRequested(AActor* OwnerActor, bool bStart, EGASFeedbackEvent EventType, FName LoopKey, bool bAutoDetectSurface, EPhysicalSurface OverrideSurface, float FadeSeconds, float VolumeScale);
+	UFUNCTION()
+	void HandleBusManagedLoopModulationRequested(AActor* OwnerActor, FName LoopKey, FName FloatParamName, float FloatParamValue, float PitchMultiplier, float VolumeMultiplier, float LowPassCutoffHz);
+	UFUNCTION()
+	void HandleBusThreatPriorityDuckRequested(float HoldSeconds, float MusicDuckMult, float PlayerSFXScale);
 	bool StartTrackInternal(const FGASMusicTrackEntry& Entry, EGASMusicState InitialState, float CrossfadeSeconds);
 	void ApplyMixToComponent(UAudioComponent* TargetComp, const FGASMusicStateMix& Mix, float TransitionSeconds, bool bApplyVolumeViaAdjust) const;
 	void ApplyCurrentMixToActiveMusic(float OverrideTransitionSeconds);

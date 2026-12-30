@@ -5,6 +5,7 @@
 #if WITH_EDITOR
 #include "AnimGraphNode_BlendListByBool.h"
 #include "AnimGraphNode_BlendSpacePlayer.h"
+#include "AnimGraphNode_Inertialization.h"
 #include "AnimGraphNode_LayeredBoneBlend.h"
 #include "AnimGraphNode_Root.h"
 #include "AnimGraphNode_RotationOffsetBlendSpace.h"
@@ -29,6 +30,7 @@
 #include "Factories/AnimBlueprintFactory.h"
 #include "Factories/AnimMontageFactory.h"
 #include "Factories/BlendSpaceFactoryNew.h"
+#include "HAL/IConsoleManager.h"
 #include "IAssetTools.h"
 #include "K2Node_VariableGet.h"
 #include "Kismet2/BlueprintEditorUtils.h"
@@ -167,6 +169,63 @@ namespace EnemyOnboardingHelpers
 		}
 		OutPin->MakeLinkTo(InPin);
 		return true;
+	}
+
+	static void SetBlendListInertialization(UAnimGraphNode_BlendListByBool* BlendNode)
+	{
+		if (!BlendNode)
+		{
+			return;
+		}
+		if (FProperty* Prop = FAnimNode_BlendListBase::StaticStruct()->FindPropertyByName(TEXT("TransitionType")))
+		{
+			void* ValPtr = Prop->ContainerPtrToValuePtr<void>(&BlendNode->Node);
+			if (FEnumProperty* EnumProp = CastField<FEnumProperty>(Prop))
+			{
+				if (FNumericProperty* Under = EnumProp->GetUnderlyingProperty())
+				{
+					Under->SetIntPropertyValue(ValPtr, static_cast<int64>(EBlendListTransitionType::Inertialization));
+				}
+			}
+			else if (FByteProperty* ByteProp = CastField<FByteProperty>(Prop))
+			{
+				ByteProp->SetPropertyValue(ValPtr, static_cast<uint8>(EBlendListTransitionType::Inertialization));
+			}
+		}
+	}
+
+	static bool SaveAssetPackage(UObject* Asset)
+	{
+		if (!Asset)
+		{
+			return false;
+		}
+		UPackage* Pkg = Asset->GetOutermost();
+		if (!Pkg)
+		{
+			return false;
+		}
+		FString Filename;
+		if (!FPackageName::TryConvertLongPackageNameToFilename(Pkg->GetName(), Filename, FPackageName::GetAssetPackageExtension()))
+		{
+			UE_LOG(LogTemp, Error, TEXT("[Phase1Anim] Failed to resolve filename for package '%s'"), *Pkg->GetName());
+			return false;
+		}
+		FSavePackageArgs SaveArgs;
+		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+		SaveArgs.Error = GError;
+		const bool bSaved = UPackage::SavePackage(Pkg, Asset, *Filename, SaveArgs);
+		UE_LOG(LogTemp, Log, TEXT("[Phase1Anim] Save '%s' -> %s"), *Pkg->GetName(), bSaved ? TEXT("OK") : TEXT("FAIL"));
+		return bSaved;
+	}
+
+	static FEnemyBS2DSampleSpec MakeBSSpec(UAnimSequence* Seq, float DirDeg, float Speed)
+	{
+		FEnemyBS2DSampleSpec Spec;
+		Spec.Sequence = Seq;
+		Spec.DirectionDeg = DirDeg;
+		Spec.Speed = Speed;
+		return Spec;
 	}
 }
 #endif
@@ -355,7 +414,7 @@ UBlendSpace* UEnemyOnboardingEditorLibrary::CreateOrUpdateLocomotionBlendSpace2D
 	ParamY.GridNum = 4;
 	ParamY.bWrapInput = false;
 
-	BS->TargetWeightInterpolationSpeedPerSec = 6.0f;
+	BS->TargetWeightInterpolationSpeedPerSec = 14.0f;
 
 	while (BS->GetNumberOfBlendSamples() > 0)
 	{
@@ -462,6 +521,7 @@ UAnimBlueprint* UEnemyOnboardingEditorLibrary::BuildUnifiedEnemyAnimTemplate(con
 
 	UAnimGraphNode_BlendSpacePlayer* BSLoco = SpawnAnimNode<UAnimGraphNode_BlendSpacePlayer>(AnimGraph, -900, -140);
 	BSLoco->Node.SetLoop(true);
+	BSLoco->Node.SetResetPlayTimeWhenBlendSpaceChanges(false);
 	ExposeOptionalPin(BSLoco, FName(TEXT("BlendSpace")));
 	ExposeOptionalPin(BSLoco, FName(TEXT("PlayRate")));
 	TryLink(SpawnVarGetPin(AnimGraph, FName(TEXT("ActiveLocomotionBS")), -1180, -220),
@@ -474,6 +534,7 @@ UAnimBlueprint* UEnemyOnboardingEditorLibrary::BuildUnifiedEnemyAnimTemplate(con
 		FindPinSafe(BSLoco, EGPD_Input, { TEXT("PlayRate") }), TEXT("BSLoco.PlayRate"));
 
 	UAnimGraphNode_BlendListByBool* BlendIdleMove = SpawnAnimNode<UAnimGraphNode_BlendListByBool>(AnimGraph, -520, 20);
+	SetBlendListInertialization(BlendIdleMove);
 	TArray<float>& IdleMoveBlendTimes = const_cast<TArray<float>&>(BlendIdleMove->Node.GetBlendTimes());
 	if (IdleMoveBlendTimes.Num() >= 2)
 	{
@@ -494,6 +555,7 @@ UAnimBlueprint* UEnemyOnboardingEditorLibrary::BuildUnifiedEnemyAnimTemplate(con
 		FindPinSafe(SeqFall, EGPD_Input, { TEXT("Sequence") }), TEXT("SeqFall.Sequence"));
 
 	UAnimGraphNode_BlendListByBool* BlendAirGround = SpawnAnimNode<UAnimGraphNode_BlendListByBool>(AnimGraph, -200, -40);
+	SetBlendListInertialization(BlendAirGround);
 	TArray<float>& AirGroundBlendTimes = const_cast<TArray<float>&>(BlendAirGround->Node.GetBlendTimes());
 	if (AirGroundBlendTimes.Num() >= 2)
 	{
@@ -567,7 +629,12 @@ UAnimBlueprint* UEnemyOnboardingEditorLibrary::BuildUnifiedEnemyAnimTemplate(con
 	TryLink(FindPinSafe(SlotHitAdd, EGPD_Output, {}),
 		FindPinSafe(SlotDefault, EGPD_Input, { TEXT("Source") }), TEXT("SlotDefault.Source"));
 
+	// 6. 显式 Inertialization 惯性混合节点（配合 BlendList TransitionType=Inertialization 消除僵硬滞后）
+	UAnimGraphNode_Inertialization* InertNode = SpawnAnimNode<UAnimGraphNode_Inertialization>(AnimGraph, 1880, 0);
+	RootNode->NodePosX = 2140;
 	TryLink(FindPinSafe(SlotDefault, EGPD_Output, {}),
+		FindPinSafe(InertNode, EGPD_Input, { TEXT("Source") }), TEXT("InertNode.Source"));
+	TryLink(FindPinSafe(InertNode, EGPD_Output, {}),
 		FindPinSafe(RootNode, EGPD_Input, { TEXT("Result") }), TEXT("Root.Result"));
 
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(AnimBP);
@@ -665,3 +732,318 @@ bool UEnemyOnboardingEditorLibrary::BindPhysicalMaterialToPhysicsAsset(UPhysicsA
 	return false;
 #endif
 }
+
+bool UEnemyOnboardingEditorLibrary::ApplyPhase1AnimAndToiletBotUpgrade()
+{
+#if WITH_EDITOR
+	using namespace EnemyOnboardingHelpers;
+	bool bAllOK = true;
+
+	// 1. 重建 ABPT_Enemy_Unified（插入 Inertialization + BlendList Inertialization + bResetPlayTime=false）
+	UAnimBlueprint* TemplateBP = BuildUnifiedEnemyAnimTemplate(TEXT("/Game/Core/botAnim/Master/ABPT_Enemy_Unified"));
+	if (!TemplateBP)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[Phase1Anim] Failed to rebuild ABPT_Enemy_Unified."));
+		return false;
+	}
+	bAllOK &= SaveAssetPackage(TemplateBP);
+
+	const TCHAR* ChildAnimBPs[] = {
+		TEXT("/Game/Core/botAnim/Paragon/Wraith/ABP_Bot_Wraith.ABP_Bot_Wraith"),
+		TEXT("/Game/Core/botAnim/Paragon/GRIMexe/ABP_Bot_GRIMexe.ABP_Bot_GRIMexe"),
+		TEXT("/Game/Core/botAnim/Paragon/Murdock/ABP_Bot_Murdock.ABP_Bot_Murdock")
+	};
+	for (const TCHAR* Path : ChildAnimBPs)
+	{
+		if (UAnimBlueprint* ChildBP = LoadObject<UAnimBlueprint>(nullptr, Path))
+		{
+			FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(ChildBP);
+			FKismetEditorUtilities::CompileBlueprint(ChildBP);
+			bAllOK &= SaveAssetPackage(ChildBP);
+		}
+		else
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[Phase1Anim] Child AnimBP not found: %s"), Path);
+			bAllOK = false;
+		}
+	}
+
+	// 2. 提升现役 BlendSpace 权重插值速率至 14.0f
+	const TCHAR* ExistingBSPaths[] = {
+		TEXT("/Game/Core/botAnim/Paragon/Wraith/BS_Wraith_Locomotion.BS_Wraith_Locomotion"),
+		TEXT("/Game/ParagonGRIMexe/Characters/Heroes/GRIM/Animations/Blendspaces/GRIM_Locomotion_BS.GRIM_Locomotion_BS"),
+		TEXT("/Game/ParagonMurdock/Characters/Heroes/Murdock/Animations/BlendSpaces/Murdock_Locomotion_BS.Murdock_Locomotion_BS"),
+		TEXT("/Game/Core/botAnim/小机器人/bs_ttBotWalkRun.bs_ttBotWalkRun")
+	};
+	for (const TCHAR* BSPath : ExistingBSPaths)
+	{
+		if (UBlendSpace* BS = LoadObject<UBlendSpace>(nullptr, BSPath))
+		{
+			BS->Modify();
+			BS->TargetWeightInterpolationSpeedPerSec = 14.0f;
+			BS->PostEditChange();
+			BS->MarkPackageDirty();
+			bAllOK &= SaveAssetPackage(BS);
+		}
+		else
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[Phase1Anim] BlendSpace not found: %s"), BSPath);
+			bAllOK = false;
+		}
+	}
+
+	// 3. 确保 DA_AnimProfile_Wraith 配置了 AutoFire 快射回退序列
+	if (UEnemyAnimProfileData* WraithProfile = LoadObject<UEnemyAnimProfileData>(
+			nullptr, TEXT("/Game/Core/botAnim/Paragon/Wraith/DA_AnimProfile_Wraith.DA_AnimProfile_Wraith")))
+	{
+		if (UAnimSequence* FastFire = LoadObject<UAnimSequence>(
+				nullptr, TEXT("/Game/ParagonWraith/Characters/Heroes/Wraith/Animations/Fire_A_Fast_V1.Fire_A_Fast_V1")))
+		{
+			const FGameplayTag AutoFireTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.AutoFire"), false);
+			if (AutoFireTag.IsValid())
+			{
+				WraithProfile->Modify();
+				WraithProfile->ActionSequenceFallbacks.Add(AutoFireTag, FastFire);
+				WraithProfile->MarkPackageDirty();
+				bAllOK &= SaveAssetPackage(WraithProfile);
+			}
+		}
+	}
+
+	// 4. 给 ToiletMech 共享 Skeleton 写入标准插槽
+	USkeleton* ToiletSkel = LoadObject<USkeleton>(
+		nullptr, TEXT("/Game/SciFi_ToiletMech/Mesh/SKEL_SciFi_ToiletMech_Skeleton.SKEL_SciFi_ToiletMech_Skeleton"));
+	if (!ToiletSkel)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[Phase1Anim] ToiletMech Skeleton not found."));
+		return false;
+	}
+
+	const FName MuzzleParent = (ToiletSkel->GetReferenceSkeleton().FindBoneIndex(FName("weapon_r")) != INDEX_NONE)
+		? FName("weapon_r")
+		: FName("hand_r");
+	bAllOK &= AddOrCopySocketToSkeleton(ToiletSkel, FName("Socket_Muzzle"), MuzzleParent, FVector(45.0f, 0.0f, 10.0f));
+	bAllOK &= AddOrCopySocketToSkeleton(ToiletSkel, FName("Socket_Weakspot"), FName("head"), FVector(0.0f, 0.0f, 12.0f));
+	bAllOK &= AddOrCopySocketToSkeleton(ToiletSkel, FName("Socket_CoreVFX"), FName("spine_02"));
+	bAllOK &= SaveAssetPackage(ToiletSkel);
+
+	auto LoadSeq = [](const TCHAR* Name) -> UAnimSequence*
+	{
+		const FString FullPath = FString::Printf(TEXT("/Game/SciFi_ToiletMech/Animation/%s.%s"), Name, Name);
+		UAnimSequence* Seq = LoadObject<UAnimSequence>(nullptr, *FullPath);
+		if (!Seq)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[Phase1Anim] Missing ToiletMech seq: %s"), *FullPath);
+		}
+		return Seq;
+	};
+
+	UAnimSequence* Idle2 = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Idle2"));
+	UAnimSequence* Idle3 = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Idle3"));
+	UAnimSequence* WalkF = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Walk_F"));
+	UAnimSequence* WalkB = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Walk_B"));
+	UAnimSequence* WalkL = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Walk_L"));
+	UAnimSequence* WalkR = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Walk_R"));
+	UAnimSequence* RunSeq = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Run"));
+
+	UAnimSequence* WalkFShoot = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Walk_F_Shoot"));
+	UAnimSequence* WalkBShoot = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Walk_B_Shoot"));
+	UAnimSequence* WalkLShoot = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Walk_L_Shoot"));
+	UAnimSequence* WalkRShoot = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Walk_R_Shoot"));
+
+	UAnimSequence* JumpStart = LoadSeq(TEXT("Anim_SciFi_ToiletMech_JumpStart"));
+	UAnimSequence* JumpLoop = LoadSeq(TEXT("Anim_SciFi_ToiletMech_JumpLoop"));
+	UAnimSequence* JumpEnd = LoadSeq(TEXT("Anim_SciFi_ToiletMech_JumpEnd"));
+	UAnimSequence* KnockLoop = LoadSeq(TEXT("Anim_SciFi_ToiletMech_KnockLoop"));
+
+	UAnimSequence* AttackShoot = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Attack6_Shoot_射击"));
+	UAnimSequence* AttackSweep = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Attack2_横扫"));
+	UAnimSequence* AttackKick = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Attack3_前踢"));
+	UAnimSequence* AttackSlam = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Attack4_锤地"));
+	UAnimSequence* AttackPunch = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Attack5_踏步拳"));
+
+	UAnimSequence* HitF = LoadSeq(TEXT("Anim_SciFi_ToiletMech_GetHit_F"));
+	UAnimSequence* HitB = LoadSeq(TEXT("Anim_SciFi_ToiletMech_GetHit_B"));
+	UAnimSequence* HitL = LoadSeq(TEXT("Anim_SciFi_ToiletMech_GetHit_L"));
+	UAnimSequence* HitR = LoadSeq(TEXT("Anim_SciFi_ToiletMech_GetHit_R"));
+
+	UAnimSequence* Death1 = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Death1"));
+	UAnimSequence* Death2 = LoadSeq(TEXT("Anim_SciFi_ToiletMech_Death2"));
+
+	// 5. 生成 BS_ToiletBot_Locomotion 与 BS_ToiletBot_WalkShoot
+	TArray<FEnemyBS2DSampleSpec> LocoSamples;
+	LocoSamples.Add(MakeBSSpec(Idle2, -180.0f, 0.0f));
+	LocoSamples.Add(MakeBSSpec(Idle2, 0.0f, 0.0f));
+	LocoSamples.Add(MakeBSSpec(Idle2, 180.0f, 0.0f));
+	LocoSamples.Add(MakeBSSpec(WalkB, -180.0f, 300.0f));
+	LocoSamples.Add(MakeBSSpec(WalkL, -90.0f, 300.0f));
+	LocoSamples.Add(MakeBSSpec(WalkF, 0.0f, 300.0f));
+	LocoSamples.Add(MakeBSSpec(WalkR, 90.0f, 300.0f));
+	LocoSamples.Add(MakeBSSpec(WalkB, 180.0f, 300.0f));
+	LocoSamples.Add(MakeBSSpec(WalkB, -180.0f, 600.0f));
+	LocoSamples.Add(MakeBSSpec(WalkL, -90.0f, 600.0f));
+	LocoSamples.Add(MakeBSSpec(RunSeq, 0.0f, 600.0f));
+	LocoSamples.Add(MakeBSSpec(WalkR, 90.0f, 600.0f));
+	LocoSamples.Add(MakeBSSpec(WalkB, 180.0f, 600.0f));
+	UBlendSpace* BSLoco = CreateOrUpdateLocomotionBlendSpace2D(
+		ToiletSkel, LocoSamples, TEXT("/Game/Core/botAnim/ToiletBot/BS_ToiletBot_Locomotion"), 600.0f);
+	bAllOK &= SaveAssetPackage(BSLoco);
+
+	TArray<FEnemyBS2DSampleSpec> ShootLocoSamples;
+	ShootLocoSamples.Add(MakeBSSpec(Idle3, -180.0f, 0.0f));
+	ShootLocoSamples.Add(MakeBSSpec(Idle3, 0.0f, 0.0f));
+	ShootLocoSamples.Add(MakeBSSpec(Idle3, 180.0f, 0.0f));
+	ShootLocoSamples.Add(MakeBSSpec(WalkBShoot, -180.0f, 280.0f));
+	ShootLocoSamples.Add(MakeBSSpec(WalkLShoot, -90.0f, 280.0f));
+	ShootLocoSamples.Add(MakeBSSpec(WalkFShoot, 0.0f, 280.0f));
+	ShootLocoSamples.Add(MakeBSSpec(WalkRShoot, 90.0f, 280.0f));
+	ShootLocoSamples.Add(MakeBSSpec(WalkBShoot, 180.0f, 280.0f));
+	ShootLocoSamples.Add(MakeBSSpec(WalkBShoot, -180.0f, 450.0f));
+	ShootLocoSamples.Add(MakeBSSpec(WalkLShoot, -90.0f, 450.0f));
+	ShootLocoSamples.Add(MakeBSSpec(WalkFShoot, 0.0f, 450.0f));
+	ShootLocoSamples.Add(MakeBSSpec(WalkRShoot, 90.0f, 450.0f));
+	ShootLocoSamples.Add(MakeBSSpec(WalkBShoot, 180.0f, 450.0f));
+	UBlendSpace* BSShoot = CreateOrUpdateLocomotionBlendSpace2D(
+		ToiletSkel, ShootLocoSamples, TEXT("/Game/Core/botAnim/ToiletBot/BS_ToiletBot_WalkShoot"), 450.0f);
+	bAllOK &= SaveAssetPackage(BSShoot);
+
+	// 6. 生成标准 Montages + 修复旧 AM_attack_shoot 到 UpperBody
+	UAnimMontage* AMShoot = CreateOrUpdateAnimMontageFromSequence(
+		AttackShoot, FName("UpperBody"), true, TEXT("/Game/Core/botAnim/ToiletBot/Montages/AM_ToiletBot_Shoot"));
+	bAllOK &= SaveAssetPackage(AMShoot);
+
+	UAnimMontage* AMLegacyShoot = CreateOrUpdateAnimMontageFromSequence(
+		AttackShoot, FName("UpperBody"), true, TEXT("/Game/Core/botAnim/小机器人/AM_attack_shoot"));
+	bAllOK &= SaveAssetPackage(AMLegacyShoot);
+
+	UAnimMontage* AMSweep = CreateOrUpdateAnimMontageFromSequence(
+		AttackSweep, FName("DefaultSlot"), true, TEXT("/Game/Core/botAnim/ToiletBot/Montages/AM_ToiletBot_MeleeSweep"));
+	bAllOK &= SaveAssetPackage(AMSweep);
+
+	UAnimMontage* AMPounce = CreateOrUpdateAnimMontageFromSequence(
+		AttackKick, FName("DefaultSlot"), true, TEXT("/Game/Core/botAnim/ToiletBot/Montages/AM_ToiletBot_MeleePounce"));
+	bAllOK &= SaveAssetPackage(AMPounce);
+
+	UAnimMontage* AMSlam = CreateOrUpdateAnimMontageFromSequence(
+		AttackSlam, FName("DefaultSlot"), true, TEXT("/Game/Core/botAnim/ToiletBot/Montages/AM_ToiletBot_HeavySlam"));
+	bAllOK &= SaveAssetPackage(AMSlam);
+
+	UAnimMontage* AMPunch = CreateOrUpdateAnimMontageFromSequence(
+		AttackPunch, FName("DefaultSlot"), true, TEXT("/Game/Core/botAnim/ToiletBot/Montages/AM_ToiletBot_StepPunch"));
+	bAllOK &= SaveAssetPackage(AMPunch);
+
+	UAnimMontage* AMHitF = CreateOrUpdateAnimMontageFromSequence(
+		HitF, FName("DefaultSlot"), true, TEXT("/Game/Core/botAnim/ToiletBot/Montages/AM_ToiletBot_HitReact_Front"));
+	UAnimMontage* AMHitB = CreateOrUpdateAnimMontageFromSequence(
+		HitB, FName("DefaultSlot"), true, TEXT("/Game/Core/botAnim/ToiletBot/Montages/AM_ToiletBot_HitReact_Back"));
+	UAnimMontage* AMHitL = CreateOrUpdateAnimMontageFromSequence(
+		HitL, FName("DefaultSlot"), true, TEXT("/Game/Core/botAnim/ToiletBot/Montages/AM_ToiletBot_HitReact_Left"));
+	UAnimMontage* AMHitR = CreateOrUpdateAnimMontageFromSequence(
+		HitR, FName("DefaultSlot"), true, TEXT("/Game/Core/botAnim/ToiletBot/Montages/AM_ToiletBot_HitReact_Right"));
+	bAllOK &= SaveAssetPackage(AMHitF);
+	bAllOK &= SaveAssetPackage(AMHitB);
+	bAllOK &= SaveAssetPackage(AMHitL);
+	bAllOK &= SaveAssetPackage(AMHitR);
+
+	UAnimMontage* AMDeath1 = CreateOrUpdateAnimMontageFromSequence(
+		Death1, FName("DefaultSlot"), false, TEXT("/Game/Core/botAnim/ToiletBot/Montages/AM_ToiletBot_Death_1"));
+	UAnimMontage* AMDeath2 = CreateOrUpdateAnimMontageFromSequence(
+		Death2, FName("DefaultSlot"), false, TEXT("/Game/Core/botAnim/ToiletBot/Montages/AM_ToiletBot_Death_2"));
+	bAllOK &= SaveAssetPackage(AMDeath1);
+	bAllOK &= SaveAssetPackage(AMDeath2);
+
+	// 7. 生成统一子动画蓝图 ABP_ToiletBot_Unified
+	UAnimBlueprint* ToiletABP = CreateChildEnemyAnimBlueprint(
+		TemplateBP, ToiletSkel, TEXT("/Game/Core/botAnim/ToiletBot/ABP_ToiletBot_Unified"));
+	bAllOK &= SaveAssetPackage(ToiletABP);
+
+	// 8. 创建/更新 DA_AnimProfile_ToiletMech
+	const FString ProfilePkgPath = TEXT("/Game/Core/botAnim/ToiletBot/DA_AnimProfile_ToiletMech");
+	const FString ProfileObjPath = ProfilePkgPath + TEXT(".DA_AnimProfile_ToiletMech");
+	UEnemyAnimProfileData* ToiletProfile = LoadObject<UEnemyAnimProfileData>(nullptr, *ProfileObjPath);
+	if (!ToiletProfile)
+	{
+		UPackage* Pkg = CreatePackage(*ProfilePkgPath);
+		ToiletProfile = NewObject<UEnemyAnimProfileData>(Pkg, FName(TEXT("DA_AnimProfile_ToiletMech")), RF_Public | RF_Standalone);
+		FAssetRegistryModule::AssetCreated(ToiletProfile);
+	}
+
+	ToiletProfile->Modify();
+	ToiletProfile->LocomotionBS = BSLoco;
+	ToiletProfile->AttackingLocomotionBS = BSShoot;
+	ToiletProfile->IdleAnim = Idle2;
+	ToiletProfile->CombatIdleAnim = Idle3;
+	ToiletProfile->JumpStartAnim = JumpStart;
+	ToiletProfile->FallLoopAnim = JumpLoop;
+	ToiletProfile->LandAnim = JumpEnd;
+	ToiletProfile->StunLoopAnim = KnockLoop;
+	ToiletProfile->ReferenceWalkSpeed = 480.0f;
+	ToiletProfile->MoveSpeedThreshold = 10.0f;
+	ToiletProfile->UpperBodyBlendBone = FName(TEXT("spine_01"));
+	ToiletProfile->bDisableLegIK = true;
+	ToiletProfile->WeakspotRadiusCm = 24.0f;
+	ToiletProfile->MuzzleSocketName = FName(TEXT("Socket_Muzzle"));
+	ToiletProfile->WeakspotSocketName = FName(TEXT("Socket_Weakspot"));
+	ToiletProfile->CoreVFXSocketName = FName(TEXT("Socket_CoreVFX"));
+
+	ToiletProfile->ActionMontages.Reset();
+	if (AMShoot)
+	{
+		ToiletProfile->ActionMontages.Add(FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.shoot"), false), AMShoot);
+		ToiletProfile->ActionMontages.Add(FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.AutoFire"), false), AMShoot);
+	}
+	if (AMSweep)
+	{
+		ToiletProfile->ActionMontages.Add(FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.MeleeSweep"), false), AMSweep);
+	}
+	if (AMPounce)
+	{
+		ToiletProfile->ActionMontages.Add(FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.MeleePounce"), false), AMPounce);
+	}
+
+	ToiletProfile->ActionSequenceFallbacks.Reset();
+	if (WalkFShoot)
+	{
+		ToiletProfile->ActionSequenceFallbacks.Add(FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.AutoFire"), false), WalkFShoot);
+	}
+	if (AttackShoot)
+	{
+		ToiletProfile->ActionSequenceFallbacks.Add(FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.EliteBurstPlasma"), false), AttackShoot);
+	}
+
+	ToiletProfile->HitReactFront = AMHitF;
+	ToiletProfile->HitReactBack = AMHitB;
+	ToiletProfile->HitReactLeft = AMHitL;
+	ToiletProfile->HitReactRight = AMHitR;
+
+	ToiletProfile->DeathMontages.Reset();
+	if (AMDeath1) { ToiletProfile->DeathMontages.Add(AMDeath1); }
+	if (AMDeath2) { ToiletProfile->DeathMontages.Add(AMDeath2); }
+
+	ToiletProfile->DeathDissolveMaterial = TSoftObjectPtr<UMaterialInterface>(
+		FSoftObjectPath(TEXT("/Game/Core/Materials/M_GAS_CyberDissolve_Masked.M_GAS_CyberDissolve_Masked")));
+
+	ToiletProfile->MarkPackageDirty();
+	bAllOK &= SaveAssetPackage(ToiletProfile);
+
+	UE_LOG(LogTemp, Display, TEXT("[Phase1Anim] Completed. bAllOK=%d"), bAllOK ? 1 : 0);
+	return bAllOK;
+#else
+	return false;
+#endif
+}
+
+#if WITH_EDITOR
+namespace
+{
+	static FAutoConsoleCommand CmdSetupPhase1Anim(
+		TEXT("gas.editor.setup_phase1_anim"),
+		TEXT("Run Phase 1 automated animation upgrade (Inertialization, BlendSpace interp 14, ToiletBot unified assets)."),
+		FConsoleCommandDelegate::CreateStatic([]()
+		{
+			const bool bOK = UEnemyOnboardingEditorLibrary::ApplyPhase1AnimAndToiletBotUpgrade();
+			UE_LOG(LogTemp, Display, TEXT("[gas.editor.setup_phase1_anim] Finished -> %s"), bOK ? TEXT("SUCCESS") : TEXT("WITH_WARNINGS"));
+		})
+	);
+}
+#endif

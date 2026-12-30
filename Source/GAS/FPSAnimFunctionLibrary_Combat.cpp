@@ -3,10 +3,10 @@
 #include "FPSAnimFunctionLibrary.h"
 #include "DoomAttributeSet.h"
 #include "DoomBaseCharacter.h"
+#include "CombatEventBusSubsystem.h"
 #include "DroneFlightComponent.h"
-#include "CombatJuiceSubsystem.h"
 #include "EnemyAnimBase.h"
-#include "GASAudioSubsystem.h"
+#include "GASCoreAssetSettings.h"
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraSystem.h"
 #include "GameFramework/Character.h"
@@ -50,7 +50,7 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 		TSubclassOf<UGameplayEffect> EffectiveGEClass = DamageGEClass;
 		if (!EffectiveGEClass)
 		{
-			EffectiveGEClass = LoadClass<UGameplayEffect>(nullptr, TEXT("/Game/bps/gameplayEffect-Ability/GE_Damage.GE_Damage_C"));
+			EffectiveGEClass = UGASCoreAssetSettings::Get()->DefaultDamageGEClass.LoadSynchronous();
 		}
 
 		if (EffectiveGEClass)
@@ -77,9 +77,9 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 					if (!ToInstigator2D.IsNearlyZero() && FVector::DotProduct(Forward2D, ToInstigator2D) >= FMath::Cos(FMath::DegreesToRadians(55.0f)))
 					{
 						EffectiveDamage *= 0.72f;
-						if (UGASAudioSubsystem* AudioSub = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+						if (UCombatEventBusSubsystem* EventBus = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
 						{
-							AudioSub->PlaySurfaceFeedback(
+							EventBus->BroadcastSurfaceFeedback(
 								EGASFeedbackEvent::Impact,
 								EPhysicalSurface::SurfaceType2,
 								TargetActor->GetActorLocation() + FVector(0.0f, 0.0f, 55.0f),
@@ -98,44 +98,61 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 
 				TargetASC->ApplyGameplayEffectSpecToSelf(*SpecHandle.Data.Get());
 
-				if (UGASAudioSubsystem* AudioSub = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
-				{
-					AudioSub->NotifyCombatHit(InstigatorActor, TargetActor, bIsWeakspot, TargetActor->GetActorLocation(), FVector::UpVector);
+				const ADoomBaseCharacter* VictimDoomAfter = Cast<ADoomBaseCharacter>(TargetActor);
+				const bool bVictimDiedNow = (VictimDoomAfter && VictimDoomAfter->bIsDead);
 
-					if (InstigatorActor != TargetActor)
+				if (UCombatEventBusSubsystem* EventBus = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
+				{
+					EventBus->BroadcastCombatHit(
+						InstigatorActor,
+						TargetActor,
+						bIsWeakspot,
+						EffectiveDamage,
+						bVictimDiedNow,
+						TargetActor->GetActorLocation(),
+						FVector::UpVector
+					);
+				}
+
+				if (InstigatorActor != TargetActor)
+				{
+					if (const APawn* VictimPawn = Cast<APawn>(TargetActor); !VictimPawn || !VictimPawn->IsPlayerControlled())
 					{
-						if (const APawn* VictimPawn = Cast<APawn>(TargetActor); !VictimPawn || !VictimPawn->IsPlayerControlled())
+						if (!bIsWeakspot && !bVictimDiedNow)
 						{
-							if (UCombatJuiceSubsystem* JuiceSub = TargetActor->GetWorld()->GetSubsystem<UCombatJuiceSubsystem>())
+							if (UEnemyRigDriverComponent* RigDriver = TargetActor->FindComponentByClass<UEnemyRigDriverComponent>())
 							{
-								JuiceSub->TriggerHitFlash(TargetActor, bIsWeakspot ? 0.15f : 0.10f, 1.0f);
-								if (!bIsWeakspot)
-								{
-									const ADoomBaseCharacter* VictimDoom = Cast<ADoomBaseCharacter>(TargetActor);
-									if (!VictimDoom || !VictimDoom->bIsDead)
-									{
-										if (UEnemyRigDriverComponent* RigDriver = TargetActor->FindComponentByClass<UEnemyRigDriverComponent>())
-										{
-											RigDriver->PlayDirectionalLightHitReact(InstigatorActor);
-										}
-									}
-								}
-								const APawn* InstPawn = Cast<APawn>(InstigatorActor);
-								if (InstPawn && InstPawn->IsPlayerControlled() && (bIsWeakspot || EffectiveDamage >= 28.0f))
-								{
-									JuiceSub->TriggerHitstop(bIsWeakspot ? 0.025f : 0.028f, 0.06f);
-								}
+								RigDriver->PlayDirectionalLightHitReact(InstigatorActor);
 							}
 						}
-						else if (ADoomBaseCharacter* VictimDoom = Cast<ADoomBaseCharacter>(TargetActor))
+					}
+					else if (ADoomBaseCharacter* VictimDoom = Cast<ADoomBaseCharacter>(TargetActor); VictimDoom && !bVictimDiedNow)
+					{
+						VictimDoom->TriggerDirectionalHurtKick(InstigatorActor, 3.6f);
+					}
+				}
+
+				// 累计躯干伤害打断蓄力（阈值暴露给蓝图 ADoomBaseCharacter::ChargeInterruptDamageThreshold）
+				bool bSentPoiseBreak = false;
+				if (!bVictimDiedNow && !bIsWeakspot && InstigatorActor != TargetActor)
+				{
+					if (ADoomBaseCharacter* VictimDoom = Cast<ADoomBaseCharacter>(TargetActor))
+					{
+						if (VictimDoom->AccumulateChargeInterruptDamage(EffectiveDamage, InstigatorActor) && WeakspotTag.IsValid())
 						{
-							VictimDoom->TriggerDirectionalHurtKick(InstigatorActor, 3.6f);
+							FGameplayEventData StaggerPayload;
+							StaggerPayload.EventTag = WeakspotTag;
+							StaggerPayload.Instigator = InstigatorActor;
+							StaggerPayload.Target = TargetActor;
+							StaggerPayload.EventMagnitude = EffectiveDamage;
+							UAbilitySystemBlueprintLibrary::SendGameplayEventToActor(TargetActor, WeakspotTag, StaggerPayload);
+							bSentPoiseBreak = true;
 						}
 					}
 				}
 
-				// 发送受击打断事件（例如 Event.Hit.Weakspot 触发 GA_Enemy_HitReact 打断蓄力与赋予硬直）
-				if (HitEventTag.IsValid())
+				// 关键守卫：已死亡目标绝不再派发受击/硬直事件（根治爆头击杀尸体起立！）
+				if (!bVictimDiedNow && HitEventTag.IsValid() && !(bSentPoiseBreak && HitEventTag == WeakspotTag))
 				{
 					FGameplayEventData Payload;
 					Payload.EventTag = HitEventTag;
@@ -154,11 +171,19 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 	AController* InstigatorController = InstigatorActor ? InstigatorActor->GetInstigatorController() : nullptr;
 	UGameplayStatics::ApplyDamage(TargetActor, DamageAmount, InstigatorController, InstigatorActor, nullptr);
 
-	if (UGASAudioSubsystem* AudioSub = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+	if (UCombatEventBusSubsystem* EventBus = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
 	{
 		const FGameplayTag WeakspotTag = FGameplayTag::RequestGameplayTag(FName("Event.Hit.Weakspot"), false);
 		const bool bIsWeakspot = WeakspotTag.IsValid() && HitEventTag.IsValid() && HitEventTag.MatchesTag(WeakspotTag);
-		AudioSub->NotifyCombatHit(InstigatorActor, TargetActor, bIsWeakspot, TargetActor->GetActorLocation(), FVector::UpVector);
+		EventBus->BroadcastCombatHit(
+			InstigatorActor,
+			TargetActor,
+			bIsWeakspot,
+			DamageAmount,
+			false,
+			TargetActor->GetActorLocation(),
+			FVector::UpVector
+		);
 	}
 
 	return true;
@@ -342,16 +367,16 @@ int32 UFPSAnimFunctionLibrary::CFLF_ExplodeRadialDamage(
 		DrawDebugSphere(World, ExplodeCenter, Radius, 24, FColor::Red, false, 1.0f, 0, 2.0f);
 	}
 
-	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 	{
-		AudioSub->PlaySurfaceFeedback(
+		EventBus->BroadcastSurfaceFeedback(
 			EGASFeedbackEvent::Explosion,
 			EPhysicalSurface::SurfaceType_Default,
 			ExplodeCenter,
 			FVector::UpVector,
 			DamageCauser
 		);
-		AudioSub->TriggerMusicDuck(0.24f, 0.45f);
+		EventBus->BroadcastThreatPriorityDuck(0.24f, 0.45f, 1.0f);
 	}
 
 	// 1. 获取攻击者所属阵营
@@ -770,10 +795,11 @@ int32 UFPSAnimFunctionLibrary::CFLF_TriggerPlayerKillChainExplosion(
 	const FVector Center = DeadBotActor->GetActorLocation();
 	if (!DeadBotActor->FindComponentByClass<UDroneFlightComponent>())
 	{
-		UNiagaraSystem* VFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_GAS_KamikazeExplode_Small.NS_GAS_KamikazeExplode_Small"));
+		const UGASCoreAssetSettings* AssetSettings = UGASCoreAssetSettings::Get();
+		UNiagaraSystem* VFX = AssetSettings->DefaultKamikazeExplodeSmallVFX.LoadSynchronous();
 		if (!VFX)
 		{
-			VFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_ImpactSparks_Armor.NS_ImpactSparks_Armor"));
+			VFX = AssetSettings->DefaultImpactSparksVFX.LoadSynchronous();
 		}
 		if (VFX)
 		{

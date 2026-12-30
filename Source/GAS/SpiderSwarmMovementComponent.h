@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
+#include "EnemyMovesetData.h"
 #include "SpiderSwarmMovementComponent.generated.h"
 
 class ACharacter;
@@ -75,6 +76,38 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Juke", meta = (ClampMin = "50.0"))
 	float MinTargetDistForJukeCm = 300.0f;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Juke", meta = (ClampMin = "60.0"))
+	float JukeLedgeProbeDepthCm = 220.0f;
+
+	// --- 虫群友军分离排斥 (Phase 2) ---
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Swarm", meta = (ClampMin = "40.0"))
+	float SpiderSeparationRadiusCm = 175.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Swarm", meta = (ClampMin = "0.0"))
+	float SpiderSeparationStrength = 340.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Swarm", meta = (ClampMin = "0.02"))
+	float SeparationEvalIntervalSec = 0.08f;
+
+	// --- 蜘蛛视觉/行为变体 (Phase 2 D1-A：CPD[3..9] 零 MID 换色) ---
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Variant")
+	ESpiderKamikazeVariant SpiderVariant = ESpiderKamikazeVariant::Standard;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Variant")
+	bool bRandomizeVariantOnBeginPlay = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Variant", meta = (ClampMin = "0.5"))
+	float InstantLeapSpeedScale = 1.12f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|Variant", meta = (ClampMin = "0.5"))
+	float InstantProximitySpeedScale = 1.16f;
+
+	UFUNCTION(BlueprintCallable, Category = "Spider|Variant")
+	void SetSpiderVariant(ESpiderKamikazeVariant NewVariant);
+
+	UFUNCTION(BlueprintPure, Category = "Spider|Variant")
+	ESpiderKamikazeVariant GetSpiderVariant() const { return SpiderVariant; }
+
 	// --- 程序化爬行 / 斜坡对齐 / 滞空姿态 ---
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spider|ProceduralAnim")
 	bool bEnableProceduralAnim = true;
@@ -126,6 +159,8 @@ private:
 	void UpdateSlopeQuat(const ACharacter* Char, const UCharacterMovementComponent* CMC, float DeltaTime);
 	void ApplyMeshRotation(USceneComponent* Mesh, float ActorPitchDeg, float ActorRollDeg, float DeltaTime);
 	void UpdateCrawlLoopAudio(UWorld* World, ACharacter* Char, bool bShouldPlay, float GroundSpeed, float DeltaTime);
+	void ApplyVariantThemeAndSpeed();
+	bool IsJukeSideSafe(const UWorld* World, const ACharacter* Char, const FVector& Origin, const FVector& Right2D, float Sign) const;
 
 	UPROPERTY(Transient)
 	TWeakObjectPtr<ACharacter> OwnerCharacter;
@@ -158,4 +193,7 @@ private:
 	float ActiveJukeSign = 1.0f;
 	bool bIsJuking = false;
 	float ActiveJukeBankAlpha = 0.0f;
+
+	FVector CachedSeparationVel2D = FVector::ZeroVector;
+	float SeparationEvalAccumSec = 0.0f;
 };

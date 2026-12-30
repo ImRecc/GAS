@@ -1,9 +1,12 @@
 #include "DoomBaseCharacter.h"
+#include "Abilities/GameplayAbility.h"
 #include "AbilitySystemComponent.h"
 #include "AIController.h"
+#include "BotTacticalProfile.h"
+#include "CombatEventBusSubsystem.h"
 #include "DoomAttributeSet.h"
 #include "DroneFlightComponent.h"
-#include "GASAudioSubsystem.h"
+#include "GASCoreAssetSettings.h"
 #include "NavFilters/NavigationQueryFilter.h"
 #include "AbilitySystemBlueprintLibrary.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
@@ -285,7 +288,6 @@ void ADoomBaseCharacter::Tick(float DeltaTime)
 		}
 	}
 
-	UGASAudioSubsystem* AudioSub = GetWorld() ? GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr;
 	bool bSuppressFootsteps = false;
 	if (AbilitySystemComponent)
 	{
@@ -297,15 +299,6 @@ void ADoomBaseCharacter::Tick(float DeltaTime)
 			|| (CrouchSlideStateTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(CrouchSlideStateTag))
 			|| (WallSlideTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(WallSlideTag))
 			|| (GrapplingTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(GrapplingTag)))
-		{
-			bSuppressFootsteps = true;
-		}
-	}
-
-	if (!bSuppressFootsteps && AudioSub)
-	{
-		if (AudioSub->IsManagedLoopActive(this, FName(TEXT("Slide")))
-			|| AudioSub->IsManagedLoopActive(this, FName(TEXT("WallSlide"))))
 		{
 			bSuppressFootsteps = true;
 		}
@@ -346,11 +339,21 @@ void ADoomBaseCharacter::Tick(float DeltaTime)
 	if (AccumulatedFootstepDistanceCm >= SafeStride)
 	{
 		AccumulatedFootstepDistanceCm = FMath::Fmod(AccumulatedFootstepDistanceCm, SafeStride);
-		if (AudioSub)
+		if (UCombatEventBusSubsystem* EventBus = GetWorld() ? GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
 		{
+			const FHitResult& FloorHit = CMC->CurrentFloor.HitResult;
+			const EPhysicalSurface Surface = FloorHit.PhysMaterial.IsValid()
+				? UPhysicalMaterial::DetermineSurfaceType(FloorHit.PhysMaterial.Get())
+				: EPhysicalSurface::SurfaceType_Default;
+			const FVector FootLoc = FloorHit.bBlockingHit && !FloorHit.ImpactPoint.IsNearlyZero()
+				? FVector(FloorHit.ImpactPoint)
+				: (GetActorLocation() - FVector(0.0f, 0.0f, 80.0f));
+			const FVector FootNormal = FloorHit.bBlockingHit && !FloorHit.ImpactNormal.IsNearlyZero()
+				? FVector(FloorHit.ImpactNormal)
+				: FVector::UpVector;
 			const float Vol = bIsPlayer ? (bIsCrouched ? 0.45f : 1.0f) : BotFootstepVolumeScale;
 			const float Pitch = bIsPlayer ? 1.0f : BotFootstepPitchScale;
-			AudioSub->TriggerActorFootstep(this, Vol, Pitch);
+			EventBus->BroadcastSurfaceFeedback(EGASFeedbackEvent::Footstep, Surface, FootLoc, FootNormal, this, Vol, Pitch);
 		}
 	}
 }
@@ -368,7 +371,7 @@ void ADoomBaseCharacter::RefreshAtmosphereVFX()
 
 		if (bShouldMotes && !CyberMotesVFX->GetAsset())
 		{
-			if (UNiagaraSystem* MotesSys = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_CyberMotes.NS_CyberMotes")))
+			if (UNiagaraSystem* MotesSys = UGASCoreAssetSettings::Get()->DefaultCyberMotesVFX.LoadSynchronous())
 			{
 				CyberMotesVFX->SetAsset(MotesSys);
 			}
@@ -401,7 +404,7 @@ void ADoomBaseCharacter::RefreshAtmosphereVFX()
 
 		if (bShouldStreaks && !RainStreaksVFX->GetAsset())
 		{
-			if (UNiagaraSystem* RainSys = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_RainStreaks.NS_RainStreaks")))
+			if (UNiagaraSystem* RainSys = UGASCoreAssetSettings::Get()->DefaultRainStreaksVFX.LoadSynchronous())
 			{
 				RainStreaksVFX->SetAsset(RainSys);
 			}
@@ -434,11 +437,12 @@ void ADoomBaseCharacter::RefreshAtmosphereVFX()
 	const float OuterR = RainNightProfile ? RainNightProfile->RainCurtainOuterRadiusCm : RainCurtainOuterRadiusCm;
 	const float HeightCm = RainNightProfile ? RainNightProfile->RainCurtainHeightCm : RainCurtainHeightCm;
 
+	const UGASCoreAssetSettings* AssetSettings = UGASCoreAssetSettings::Get();
 	UStaticMesh* OpenCyl = bShouldCurtain
-		? LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Core/VFX/SM_OpenCylinder.SM_OpenCylinder"))
+		? AssetSettings->DefaultOpenCylinderMesh.LoadSynchronous()
 		: nullptr;
 
-	auto ConfigureCurtain = [bShouldCurtain, OpenCyl, HeightCm](UStaticMeshComponent* MeshComp, float RadiusCm, const TCHAR* MatPath)
+	auto ConfigureCurtain = [bShouldCurtain, OpenCyl, HeightCm](UStaticMeshComponent* MeshComp, float RadiusCm, const TSoftObjectPtr<UMaterialInterface>& MatPtr)
 	{
 		if (!MeshComp)
 		{
@@ -456,7 +460,7 @@ void ADoomBaseCharacter::RefreshAtmosphereVFX()
 		}
 		if (!MeshComp->GetMaterial(0))
 		{
-			if (UMaterialInterface* Mat = LoadObject<UMaterialInterface>(nullptr, MatPath))
+			if (UMaterialInterface* Mat = MatPtr.LoadSynchronous())
 			{
 				MeshComp->SetMaterial(0, Mat);
 			}
@@ -470,8 +474,8 @@ void ADoomBaseCharacter::RefreshAtmosphereVFX()
 		MeshComp->SetHiddenInGame(false);
 	};
 
-	ConfigureCurtain(RainCurtainInnerMesh, InnerR, TEXT("/Game/Core/VFX/MI_RainCurtain_Inner.MI_RainCurtain_Inner"));
-	ConfigureCurtain(RainCurtainOuterMesh, OuterR, TEXT("/Game/Core/VFX/MI_RainCurtain_Outer.MI_RainCurtain_Outer"));
+	ConfigureCurtain(RainCurtainInnerMesh, InnerR, AssetSettings->DefaultRainCurtainInnerMaterial);
+	ConfigureCurtain(RainCurtainOuterMesh, OuterR, AssetSettings->DefaultRainCurtainOuterMaterial);
 }
 
 #if WITH_EDITOR
@@ -499,7 +503,7 @@ void ADoomBaseCharacter::Landed(const FHitResult& Hit)
 
 	if (FallSpeed >= 260.0f)
 	{
-		if (UGASAudioSubsystem* AudioSub = GetWorld() ? GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+		if (UCombatEventBusSubsystem* EventBus = GetWorld() ? GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
 		{
 			const EPhysicalSurface Surface = Hit.PhysMaterial.IsValid()
 				? UPhysicalMaterial::DetermineSurfaceType(Hit.PhysMaterial.Get())
@@ -507,7 +511,7 @@ void ADoomBaseCharacter::Landed(const FHitResult& Hit)
 			const float VolScale = FMath::GetMappedRangeValueClamped(FVector2D(260.0f, 1100.0f), FVector2D(0.45f, 1.0f), FallSpeed);
 			const FVector LandLoc = Hit.ImpactPoint.IsNearlyZero() ? GetActorLocation() : FVector(Hit.ImpactPoint);
 			const FVector LandNormal = Hit.ImpactNormal.IsNearlyZero() ? FVector::UpVector : FVector(Hit.ImpactNormal);
-			AudioSub->PlaySurfaceFeedback(EGASFeedbackEvent::Land, Surface, LandLoc, LandNormal, this, VolScale);
+			EventBus->BroadcastSurfaceFeedback(EGASFeedbackEvent::Land, Surface, LandLoc, LandNormal, this, VolScale);
 		}
 	}
 
@@ -676,9 +680,9 @@ void ADoomBaseCharacter::OnDashCountChanged(const FOnAttributeChangeData& Data)
 
 	if (IsPlayerControlled() && Data.NewValue < Data.OldValue)
 	{
-		if (UGASAudioSubsystem* AudioSub = GetWorld()->GetSubsystem<UGASAudioSubsystem>())
+		if (UCombatEventBusSubsystem* EventBus = GetWorld()->GetSubsystem<UCombatEventBusSubsystem>())
 		{
-			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::Dash, GetActorLocation(), this);
+			EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::Dash, GetActorLocation(), this);
 		}
 	}
 
@@ -711,7 +715,7 @@ void ADoomBaseCharacter::OnDashCountChanged(const FOnAttributeChangeData& Data)
 
 void ADoomBaseCharacter::HandleDashRechargeTick()
 {
-	if (!Attributes || !GetWorld())
+	if (!Attributes || !GetWorld() || bIsDead)
 	{
 		return;
 	}
@@ -727,9 +731,9 @@ void ADoomBaseCharacter::HandleDashRechargeTick()
 
 		if (IsPlayerControlled())
 		{
-			if (UGASAudioSubsystem* AudioSub = GetWorld()->GetSubsystem<UGASAudioSubsystem>())
+			if (UCombatEventBusSubsystem* EventBus = GetWorld()->GetSubsystem<UCombatEventBusSubsystem>())
 			{
-				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DashReady, GetActorLocation(), this);
+				EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::DashReady, GetActorLocation(), this);
 			}
 		}
 	}
@@ -1008,7 +1012,7 @@ void ADoomBaseCharacter::TriggerDirectionalHurtKick(AActor* DamageCauser, float 
 	TSubclassOf<UCameraShakeBase> ShakeClass = PlayerHurtCameraShakeClass;
 	if (!ShakeClass)
 	{
-		ShakeClass = LoadClass<UCameraShakeBase>(nullptr, TEXT("/Game/Core/Feedback/cameraShake/CS_PlayerHurt.CS_PlayerHurt_C"));
+		ShakeClass = UGASCoreAssetSettings::Get()->DefaultPlayerHurtCameraShakeClass.LoadSynchronous();
 	}
 	if (ShakeClass)
 	{
@@ -1017,4 +1021,168 @@ void ADoomBaseCharacter::TriggerDirectionalHurtKick(AActor* DamageCauser, float 
 			PC->ClientStartCameraShake(ShakeClass, 1.0f);
 		}
 	}
+}
+
+void ADoomBaseCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(DashRechargeTimerHandle);
+		World->GetTimerManager().ClearTimer(BallisticArcRestoreTimerHandle);
+		World->GetTimerManager().ClearTimer(FOVPulseRestoreTimerHandle);
+		World->GetTimerManager().ClearTimer(PostShotCoverTimerHandle);
+	}
+	ClearPostShotCoverWindow();
+	Super::EndPlay(EndPlayReason);
+}
+
+void ADoomBaseCharacter::ResetTransientPlayerFeedback()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(BallisticArcRestoreTimerHandle);
+		World->GetTimerManager().ClearTimer(FOVPulseRestoreTimerHandle);
+	}
+	RestoreBallisticMovementParams();
+	if (UCharacterMovementComponent* CMC = GetCharacterMovement())
+	{
+		CMC->GravityScale = 1.0f;
+	}
+	CurrentHurtRollDeg = 0.0f;
+	TargetProceduralCameraRollDeg = 0.0f;
+	CurrentProceduralCameraRollDeg = 0.0f;
+	ResetChargeInterruptDamage();
+	ClearPostShotCoverWindow();
+	RequestTargetFOV(SavedBaseFOVForPulse, 18.0f);
+}
+
+void ADoomBaseCharacter::StartPostShotCoverWindow(float DurationSeconds)
+{
+	if (bIsDead || !AbilitySystemComponent || DurationSeconds <= 0.01f)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	static const FGameplayTag PostShotCoverTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.PostShotCover"), false);
+	if (PostShotCoverTag.IsValid() && !AbilitySystemComponent->HasMatchingGameplayTag(PostShotCoverTag))
+	{
+		AbilitySystemComponent->AddLooseGameplayTag(PostShotCoverTag);
+	}
+
+	World->GetTimerManager().ClearTimer(PostShotCoverTimerHandle);
+	World->GetTimerManager().SetTimer(
+		PostShotCoverTimerHandle,
+		this,
+		&ADoomBaseCharacter::ClearPostShotCoverWindow,
+		FMath::Max(0.05f, DurationSeconds),
+		false
+	);
+}
+
+void ADoomBaseCharacter::ClearPostShotCoverWindow()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(PostShotCoverTimerHandle);
+	}
+	if (AbilitySystemComponent)
+	{
+		static const FGameplayTag PostShotCoverTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.PostShotCover"), false);
+		if (PostShotCoverTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(PostShotCoverTag))
+		{
+			AbilitySystemComponent->RemoveLooseGameplayTag(PostShotCoverTag);
+		}
+	}
+}
+
+bool ADoomBaseCharacter::IsInPostShotCoverWindow() const
+{
+	if (!AbilitySystemComponent || bIsDead)
+	{
+		return false;
+	}
+	static const FGameplayTag PostShotCoverTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.PostShotCover"), false);
+	return PostShotCoverTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(PostShotCoverTag);
+}
+
+bool ADoomBaseCharacter::IsRunningChargeInterruptibleAbility() const
+{
+	if (!AbilitySystemComponent || bIsDead)
+	{
+		return false;
+	}
+
+	if (bChargeInterruptAnyAttackAbility)
+	{
+		static const FGameplayTag AttackingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Attacking"), false);
+		return AttackingTag.IsValid() && AbilitySystemComponent->HasMatchingGameplayTag(AttackingTag);
+	}
+
+	FGameplayTagContainer EffectiveTags = ChargeInterruptAbilityTags;
+	if (EffectiveTags.IsEmpty())
+	{
+		static const FGameplayTag DefaultChargeTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.ChargeBeam"), false);
+		if (DefaultChargeTag.IsValid())
+		{
+			EffectiveTags.AddTag(DefaultChargeTag);
+		}
+	}
+
+	if (EffectiveTags.IsEmpty())
+	{
+		return false;
+	}
+
+	for (const FGameplayAbilitySpec& Spec : AbilitySystemComponent->GetActivatableAbilities())
+	{
+		if (Spec.IsActive() && Spec.Ability && Spec.Ability->GetAssetTags().HasAny(EffectiveTags))
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool ADoomBaseCharacter::AccumulateChargeInterruptDamage(float DamageAmount, AActor* InstigatorActor)
+{
+	if (bIsDead || IsPlayerControlled() || ChargeInterruptDamageThreshold <= 0.0f || DamageAmount <= 0.0f)
+	{
+		return false;
+	}
+
+	if (!IsRunningChargeInterruptibleAbility())
+	{
+		ResetChargeInterruptDamage();
+		return false;
+	}
+
+	UWorld* World = GetWorld();
+	const double NowSec = World ? World->GetTimeSeconds() : 0.0;
+	if (LastChargeInterruptDamageTime < 0.0 || (NowSec - LastChargeInterruptDamageTime) > static_cast<double>(FMath::Max(0.1f, ChargeInterruptDamageWindowSec)))
+	{
+		AccumulatedChargeInterruptDamage = 0.0f;
+	}
+
+	AccumulatedChargeInterruptDamage += DamageAmount;
+	LastChargeInterruptDamageTime = NowSec;
+
+	if (AccumulatedChargeInterruptDamage >= ChargeInterruptDamageThreshold)
+	{
+		ResetChargeInterruptDamage();
+		return true;
+	}
+
+	return false;
+}
+
+void ADoomBaseCharacter::ResetChargeInterruptDamage()
+{
+	AccumulatedChargeInterruptDamage = 0.0f;
+	LastChargeInterruptDamageTime = -100.0;
 }

@@ -5,6 +5,7 @@
 #include "Abilities/Tasks/AbilityTask_ApplyRootMotionMoveToActorForce.h"
 #include "Abilities/Tasks/AbilityTask_WaitGameplayEvent.h"
 #include "AbilitySystemComponent.h"
+#include "CombatEventBusSubsystem.h"
 #include "CableComponent.h"
 #include "Camera/CameraComponent.h"
 #include "Camera/CameraShakeBase.h"
@@ -14,8 +15,7 @@
 #include "DoomBaseCharacter.h"
 #include "Engine/World.h"
 #include "FPSAnimFunctionLibrary.h"
-#include "GASAudioSubsystem.h"
-#include "GASHUDWidgets.h"
+#include "GASCoreAssetSettings.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
@@ -34,10 +34,6 @@ namespace GrappleDashConstants
 	const FName ParamEmissiveColor(TEXT("EmissiveColor"));
 	const FName ParamEmissiveIntensity(TEXT("EmissiveIntensity"));
 	const FName GrappleReelLoopKey(TEXT("GrappleReel"));
-	constexpr TCHAR DefaultCableMatPath[] = TEXT("/Game/customMaterials/LevelEnv/M_NeonSign_Base.M_NeonSign_Base");
-	constexpr TCHAR DefaultSparkVFXPath[] = TEXT("/Game/Core/VFX/NS_DragonBreath_SparkBurst_Small_blue.NS_DragonBreath_SparkBurst_Small_blue");
-	constexpr TCHAR DefaultPullShakePath[] = TEXT("/Game/Core/Feedback/cameraShake/CS_DashFOV.CS_DashFOV_C");
-	constexpr TCHAR DefaultLatchShakePath[] = TEXT("/Game/Core/Feedback/cameraShake/CS_LandImpact.CS_LandImpact_C");
 }
 
 UGA_GrappleDash::UGA_GrappleDash()
@@ -71,9 +67,12 @@ UGA_GrappleDash::UGA_GrappleDash()
 	if (VaultTag.IsValid()) { ActivationBlockedTags.AddTag(VaultTag); }
 	if (DeadTag.IsValid())  { ActivationBlockedTags.AddTag(DeadTag); }
 
-	LatchSparkVFX = TSoftObjectPtr<UNiagaraSystem>(FSoftObjectPath(GrappleDashConstants::DefaultSparkVFXPath));
-	PullCameraShakeClass = TSoftClassPtr<UCameraShakeBase>(FSoftObjectPath(GrappleDashConstants::DefaultPullShakePath));
-	LatchCameraShakeClass = TSoftClassPtr<UCameraShakeBase>(FSoftObjectPath(GrappleDashConstants::DefaultLatchShakePath));
+	if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+	{
+		LatchSparkVFX = CoreAssets->DefaultGrappleSparkVFX;
+		PullCameraShakeClass = CoreAssets->DefaultGrapplePullCameraShakeClass;
+		LatchCameraShakeClass = CoreAssets->DefaultGrappleLatchCameraShakeClass;
+	}
 }
 
 bool UGA_GrappleDash::CanActivateAbility(
@@ -174,11 +173,10 @@ void UGA_GrappleDash::ActivateAbility(
 		}
 	}
 
-	UGASMainHUDWidget::TriggerVisorImpulseForWorld(World, FVector2D(85.0f, -45.0f), -1.2f);
-
-	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 	{
-		AudioSub->PlayGameplaySFX(EGASFeedbackEvent::GrappleFire, Avatar->GetActorLocation(), Avatar);
+		EventBus->BroadcastVisorImpulse(FVector2D(85.0f, -45.0f), -1.2f);
+		EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::GrappleFire, Avatar->GetActorLocation(), Avatar);
 	}
 
 	EnsureCableComponent(Avatar);
@@ -225,7 +223,10 @@ void UGA_GrappleDash::StartPullPhase()
 	UNiagaraSystem* SparkSys = LatchSparkVFX.LoadSynchronous();
 	if (!SparkSys)
 	{
-		SparkSys = LoadObject<UNiagaraSystem>(nullptr, GrappleDashConstants::DefaultSparkVFXPath);
+		if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+		{
+			SparkSys = CoreAssets->DefaultGrappleSparkVFX.LoadSynchronous();
+		}
 	}
 	if (SparkSys)
 	{
@@ -234,10 +235,10 @@ void UGA_GrappleDash::StartPullPhase()
 	UFPSAnimFunctionLibrary::CFLF_SpawnImpactFlash(this, AttachLoc, -PullDir, CableEmissiveColor, 5500.0f, 420.0f, 0.10f);
 
 	// 3D 金属咬合声 + 托管收绳循环音
-	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 	{
-		AudioSub->PlaySurfaceFeedback(EGASFeedbackEvent::Impact, EPhysicalSurface::SurfaceType2, AttachLoc, -PullDir, Avatar, 1.15f, 1.25f);
-		AudioSub->StartManagedLoop(Avatar, EGASFeedbackEvent::GrappleReelLoop, GrappleDashConstants::GrappleReelLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.04f, 0.85f);
+		EventBus->BroadcastSurfaceFeedback(EGASFeedbackEvent::Impact, EPhysicalSurface::SurfaceType2, AttachLoc, -PullDir, Avatar, 1.15f, 1.25f);
+		EventBus->BroadcastManagedLoop(Avatar, true, EGASFeedbackEvent::GrappleReelLoop, GrappleDashConstants::GrappleReelLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.04f, 0.85f);
 	}
 
 	// 镜头震动 + 速度线 + FOV 张开 + 手臂回拉冲量
@@ -320,11 +321,11 @@ void UGA_GrappleDash::OnPullFinished(bool DestinationReached, bool TimedOut, FVe
 	// ---- Beat 3: 末端高抛破风与轻盈上扬 ----
 	if (World)
 	{
-		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 		{
-			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::GrappleRelease, Avatar->GetActorLocation(), Avatar);
+			EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::GrappleRelease, Avatar->GetActorLocation(), Avatar);
+			EventBus->BroadcastVisorImpulse(FVector2D(0.0f, 110.0f), 0.0f);
 		}
-		UGASMainHUDWidget::TriggerVisorImpulseForWorld(World, FVector2D(0.0f, 110.0f), 0.0f);
 	}
 
 	if (ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar))
@@ -367,11 +368,11 @@ void UGA_GrappleDash::OnJumpCancelEventReceived(FGameplayEventData Payload)
 
 	if (World)
 	{
-		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 		{
-			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::GrappleRelease, Avatar->GetActorLocation(), Avatar);
+			EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::GrappleRelease, Avatar->GetActorLocation(), Avatar);
+			EventBus->BroadcastVisorImpulse(FVector2D(0.0f, 125.0f), 0.0f);
 		}
-		UGASMainHUDWidget::TriggerVisorImpulseForWorld(World, FVector2D(0.0f, 125.0f), 0.0f);
 	}
 
 	if (ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar))
@@ -410,9 +411,9 @@ void UGA_GrappleDash::EndAbility(
 		TM.ClearTimer(CableUpdateTimerHandle);
 		TM.ClearTimer(SpeedLinesTimerHandle);
 
-		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 		{
-			AudioSub->StopManagedLoop(Avatar, GrappleDashConstants::GrappleReelLoopKey, 0.12f);
+			EventBus->BroadcastManagedLoop(Avatar, false, EGASFeedbackEvent::None, GrappleDashConstants::GrappleReelLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.12f, 1.0f);
 		}
 
 		if (UGrappleAnchorSubsystem* Subsystem = World->GetSubsystem<UGrappleAnchorSubsystem>())
@@ -504,7 +505,10 @@ void UGA_GrappleDash::EnsureCableComponent(AActor* Avatar)
 		UMaterialInterface* BaseMat = CableMaterialOverride.LoadSynchronous();
 		if (!BaseMat)
 		{
-			BaseMat = LoadObject<UMaterialInterface>(nullptr, GrappleDashConstants::DefaultCableMatPath);
+			if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+			{
+				BaseMat = CoreAssets->DefaultNeonCableMaterial.LoadSynchronous();
+			}
 		}
 		if (BaseMat)
 		{

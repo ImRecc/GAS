@@ -6,10 +6,12 @@
 #include "AbilitySystemBlueprintLibrary.h"
 #include "AbilitySystemComponent.h"
 #include "CollisionQueryParams.h"
+#include "CombatJuiceSubsystem.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "DoomBaseCharacter.h"
 #include "Engine/World.h"
-#include "GASAudioSubsystem.h"
+#include "EngineUtils.h"
+#include "CombatEventBusSubsystem.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameplayTagContainer.h"
@@ -57,6 +59,98 @@ void USpiderSwarmMovementComponent::BeginPlay()
 	CrawlPhaseRad = FMath::FRandRange(0.0f, 2.0f * PI);
 	NextHopCountdown = FMath::FRandRange(FMath::Min(HopIntervalMin, HopIntervalMax) * 0.4f, FMath::Max(HopIntervalMin, HopIntervalMax));
 	NextJukeCountdown = FMath::FRandRange(FMath::Min(JukeIntervalMin, JukeIntervalMax) * 0.4f, FMath::Max(JukeIntervalMin, JukeIntervalMax));
+
+	if (bRandomizeVariantOnBeginPlay)
+	{
+		const float Roll = FMath::FRand();
+		if (Roll < 0.40f)
+		{
+			SpiderVariant = ESpiderKamikazeVariant::Standard;
+		}
+		else if (Roll < 0.70f)
+		{
+			SpiderVariant = ESpiderKamikazeVariant::InstantLeap;
+		}
+		else
+		{
+			SpiderVariant = ESpiderKamikazeVariant::InstantProximity;
+		}
+	}
+	ApplyVariantThemeAndSpeed();
+}
+
+void USpiderSwarmMovementComponent::SetSpiderVariant(ESpiderKamikazeVariant NewVariant)
+{
+	SpiderVariant = NewVariant;
+	ApplyVariantThemeAndSpeed();
+}
+
+void USpiderSwarmMovementComponent::ApplyVariantThemeAndSpeed()
+{
+	ACharacter* Char = OwnerCharacter.Get();
+	if (!Char)
+	{
+		Char = Cast<ACharacter>(GetOwner());
+	}
+	if (!Char)
+	{
+		return;
+	}
+
+	float SpeedScale = 1.0f;
+	FLinearColor ArmorTint(1.0f, 0.34f, 0.10f, 1.0f);
+	float TintStrength = 0.65f;
+	FLinearColor AccentEmissive(1.4f, 0.30f, 0.06f, 1.0f);
+
+	switch (SpiderVariant)
+	{
+	case ESpiderKamikazeVariant::InstantLeap:
+		SpeedScale = InstantLeapSpeedScale;
+		ArmorTint = FLinearColor(0.16f, 1.0f, 0.26f, 1.0f);
+		TintStrength = 0.78f;
+		AccentEmissive = FLinearColor(0.20f, 2.4f, 0.35f, 1.0f);
+		break;
+	case ESpiderKamikazeVariant::InstantProximity:
+		SpeedScale = InstantProximitySpeedScale;
+		ArmorTint = FLinearColor(0.86f, 0.96f, 1.0f, 1.0f);
+		TintStrength = 0.80f;
+		AccentEmissive = FLinearColor(2.4f, 2.7f, 3.2f, 1.0f);
+		break;
+	case ESpiderKamikazeVariant::Standard:
+	default:
+		break;
+	}
+
+	if (UCharacterMovementComponent* CMC = OwnerCMC.Get() ? OwnerCMC.Get() : Char->GetCharacterMovement())
+	{
+		CMC->MaxWalkSpeed = CrawlSpeed * SpeedScale;
+	}
+	UCombatJuiceSubsystem::ApplyBotColorTheme(Char, ArmorTint, TintStrength, AccentEmissive);
+}
+
+bool USpiderSwarmMovementComponent::IsJukeSideSafe(
+	const UWorld* World,
+	const ACharacter* Char,
+	const FVector& Origin,
+	const FVector& Right2D,
+	float Sign) const
+{
+	if (!World || !Char || Right2D.IsNearlyZero())
+	{
+		return false;
+	}
+
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(SpiderJukeSafety), false, Char);
+	// 1. 侧向 120cm 墙体阻挡探测
+	if (World->LineTraceTestByChannel(Origin, Origin + Right2D * (120.0f * Sign), ECC_WorldStatic, Params))
+	{
+		return false;
+	}
+
+	// 2. 侧向 135cm 下探 220cm 悬崖/高台跌落安全探测（无地面则严禁侧滑坠崖）
+	const FVector SideProbeStart = Origin + Right2D * (135.0f * Sign) + FVector(0.0f, 0.0f, 20.0f);
+	const FVector SideProbeEnd = SideProbeStart - FVector(0.0f, 0.0f, FMath::Max(60.0f, JukeLedgeProbeDepthCm));
+	return World->LineTraceTestByChannel(SideProbeStart, SideProbeEnd, ECC_WorldStatic, Params);
 }
 
 void USpiderSwarmMovementComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -65,9 +159,9 @@ void USpiderSwarmMovementComponent::EndPlay(const EEndPlayReason::Type EndPlayRe
 	{
 		if (UWorld* World = GetWorld())
 		{
-			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+			if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 			{
-				AudioSub->StopManagedLoop(Owner, SpiderAudioConstants::CrawlLoopKey, 0.10f);
+				EventBus->BroadcastManagedLoop(Owner, false, EGASFeedbackEvent::None, SpiderAudioConstants::CrawlLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.10f, 1.0f);
 			}
 		}
 	}
@@ -157,41 +251,27 @@ void USpiderSwarmMovementComponent::UpdateCrawlLoopAudio(
 		return;
 	}
 
-	UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>();
-	if (!AudioSub)
+	UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>();
+	if (!EventBus)
 	{
 		return;
 	}
 
 	if (!bShouldPlay)
 	{
-		if (AudioSub->IsManagedLoopActive(Char, SpiderAudioConstants::CrawlLoopKey))
-		{
-			AudioSub->StopManagedLoop(Char, SpiderAudioConstants::CrawlLoopKey, 0.12f);
-		}
+		EventBus->BroadcastManagedLoop(Char, false, EGASFeedbackEvent::None, SpiderAudioConstants::CrawlLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.12f, 1.0f);
 		return;
 	}
 
 	CrawlAudioModAccumSec += DeltaTime;
-	if (!AudioSub->IsManagedLoopActive(Char, SpiderAudioConstants::CrawlLoopKey))
-	{
-		if (World->GetTimeSeconds() - LastCrawlStartFailWorldTime >= 3.0)
-		{
-			const bool bStarted = AudioSub->StartManagedLoop(Char, EGASFeedbackEvent::SpiderCrawlLoop, SpiderAudioConstants::CrawlLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.08f, 1.0f);
-			if (!bStarted)
-			{
-				LastCrawlStartFailWorldTime = World->GetTimeSeconds();
-			}
-			CrawlAudioModAccumSec = 0.0f;
-		}
-	}
-	else if (CrawlAudioModAccumSec >= 0.10f)
+	if (CrawlAudioModAccumSec >= 0.10f)
 	{
 		CrawlAudioModAccumSec = 0.0f;
 		const float SpeedAlpha = FMath::Clamp(GroundSpeed / FMath::Max(150.0f, CrawlSpeed), 0.0f, 1.0f);
 		const float Pitch = FMath::Lerp(CrawlAudioPitchMin, CrawlAudioPitchMax, SpeedAlpha);
 		const float Vol = FMath::Lerp(0.60f, 1.25f, SpeedAlpha);
-		AudioSub->SetManagedLoopPitchAndVolume(Char, SpiderAudioConstants::CrawlLoopKey, Pitch, Vol, 0.08f);
+		EventBus->BroadcastManagedLoop(Char, true, EGASFeedbackEvent::SpiderCrawlLoop, SpiderAudioConstants::CrawlLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.08f, 1.0f);
+		EventBus->BroadcastManagedLoopModulation(Char, SpiderAudioConstants::CrawlLoopKey, NAME_None, 0.0f, Pitch, Vol, -1.0f);
 	}
 }
 
@@ -356,17 +436,31 @@ void USpiderSwarmMovementComponent::TickComponent(
 			}
 			else
 			{
-				const float SineVal = FMath::Sin(PI * Alpha);
-				ActiveJukeBankAlpha = SineVal * ActiveJukeSign;
 				const FVector Fwd2D = CMC->Velocity.GetSafeNormal2D();
 				if (!Fwd2D.IsNearlyZero())
 				{
 					const FVector Right2D(-Fwd2D.Y, Fwd2D.X, 0.0f);
-					const float SideSpeed = SineVal * JukePeakLateralSpeed * ActiveJukeSign;
-					FVector NewVelXY(CMC->Velocity.X + Right2D.X * SideSpeed * DeltaTime * 6.0f, CMC->Velocity.Y + Right2D.Y * SideSpeed * DeltaTime * 6.0f, 0.0f);
-					NewVelXY = NewVelXY.GetClampedToMaxSize(CrawlSpeed * 1.18f);
-					CMC->Velocity.X = NewVelXY.X;
-					CMC->Velocity.Y = NewVelXY.Y;
+					const FVector Origin = Char->GetActorLocation();
+					FCollisionQueryParams LedgeParams(SCENE_QUERY_STAT(SpiderJukeActiveLedge), false, Char);
+					const FVector AheadStart = Origin + Right2D * (90.0f * ActiveJukeSign) + FVector(0.0f, 0.0f, 20.0f);
+					const bool bHasFloorAhead = World->LineTraceTestByChannel(
+						AheadStart, AheadStart - FVector(0.0f, 0.0f, FMath::Max(60.0f, JukeLedgeProbeDepthCm)), ECC_WorldStatic, LedgeParams);
+					if (!bHasFloorAhead)
+					{
+						bIsJuking = false;
+						NextJukeCountdown = 0.7f;
+					}
+					else
+					{
+						const float SineVal = FMath::Sin(PI * Alpha);
+						ActiveJukeBankAlpha = SineVal * ActiveJukeSign;
+						const float SideSpeed = SineVal * JukePeakLateralSpeed * ActiveJukeSign;
+						const float MaxSpd = FMath::Max(CrawlSpeed, CMC->MaxWalkSpeed) * 1.18f;
+						FVector NewVelXY(CMC->Velocity.X + Right2D.X * SideSpeed * DeltaTime * 6.0f, CMC->Velocity.Y + Right2D.Y * SideSpeed * DeltaTime * 6.0f, 0.0f);
+						NewVelXY = NewVelXY.GetClampedToMaxSize(MaxSpd);
+						CMC->Velocity.X = NewVelXY.X;
+						CMC->Velocity.Y = NewVelXY.Y;
+					}
 				}
 			}
 		}
@@ -378,22 +472,67 @@ void USpiderSwarmMovementComponent::TickComponent(
 				const FVector Fwd2D = CMC->Velocity.GetSafeNormal2D();
 				const FVector Right2D(-Fwd2D.Y, Fwd2D.X, 0.0f);
 				const FVector Origin = Char->GetActorLocation();
-				FCollisionQueryParams Params(SCENE_QUERY_STAT(SpiderJukeProbe), false, Char);
-				const bool bHitRight = World->LineTraceTestByChannel(Origin, Origin + Right2D * 120.0f, ECC_WorldStatic, Params);
-				const bool bHitLeft = World->LineTraceTestByChannel(Origin, Origin - Right2D * 120.0f, ECC_WorldStatic, Params);
+				const bool bRightSafe = IsJukeSideSafe(World, Char, Origin, Right2D, 1.0f);
+				const bool bLeftSafe = IsJukeSideSafe(World, Char, Origin, Right2D, -1.0f);
 
-				if (bHitRight && bHitLeft)
+				if (!bRightSafe && !bLeftSafe)
 				{
 					NextJukeCountdown = 0.6f;
 				}
 				else
 				{
-					ActiveJukeSign = bHitRight ? -1.0f : (bHitLeft ? 1.0f : (FMath::RandBool() ? 1.0f : -1.0f));
+					ActiveJukeSign = (bRightSafe && bLeftSafe)
+						? (FMath::RandBool() ? 1.0f : -1.0f)
+						: (bRightSafe ? 1.0f : -1.0f);
 					ActiveJukeDuration = FMath::FRandRange(FMath::Min(JukeDurationMin, JukeDurationMax), FMath::Max(JukeDurationMin, JukeDurationMax));
 					ActiveJukeElapsed = 0.0f;
 					bIsJuking = true;
 				}
 			}
+		}
+	}
+
+	// 2b. 虫群友军分离排斥力（防多只蜘蛛叠成一个胶囊）
+	if (SpiderSeparationRadiusCm > 10.0f && SpiderSeparationStrength > 0.0f && GroundSpeed > 60.0f)
+	{
+		SeparationEvalAccumSec += DeltaTime;
+		if (SeparationEvalAccumSec >= SeparationEvalIntervalSec)
+		{
+			SeparationEvalAccumSec = 0.0f;
+			FVector RepelAccum = FVector::ZeroVector;
+			const FVector Origin = Char->GetActorLocation();
+			for (TActorIterator<ACharacter> It(World); It; ++It)
+			{
+				ACharacter* Other = *It;
+				if (!Other || Other == Char || !Other->FindComponentByClass<USpiderSwarmMovementComponent>())
+				{
+					continue;
+				}
+				if (const ADoomBaseCharacter* OtherDoom = Cast<ADoomBaseCharacter>(Other); OtherDoom && OtherDoom->bIsDead)
+				{
+					continue;
+				}
+				FVector Away = Origin - Other->GetActorLocation();
+				Away.Z = 0.0f;
+				const float Dist = Away.Size();
+				if (Dist > 1.0f && Dist < SpiderSeparationRadiusCm)
+				{
+					const float Weight = 1.0f - (Dist / SpiderSeparationRadiusCm);
+					RepelAccum += (Away / Dist) * Weight;
+				}
+			}
+			CachedSeparationVel2D = RepelAccum.GetClampedToMaxSize(1.5f) * SpiderSeparationStrength;
+		}
+		if (!CachedSeparationVel2D.IsNearlyZero(1.0f))
+		{
+			const float MaxSpd = FMath::Max(CrawlSpeed, CMC->MaxWalkSpeed) * 1.18f;
+			FVector NewVelXY(
+				CMC->Velocity.X + CachedSeparationVel2D.X * DeltaTime * 5.0f,
+				CMC->Velocity.Y + CachedSeparationVel2D.Y * DeltaTime * 5.0f,
+				0.0f);
+			NewVelXY = NewVelXY.GetClampedToMaxSize(MaxSpd);
+			CMC->Velocity.X = NewVelXY.X;
+			CMC->Velocity.Y = NewVelXY.Y;
 		}
 	}
 

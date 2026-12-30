@@ -47,7 +47,57 @@ enum class EEnemyTacticalIntent : uint8
 	UndeployStance = 3    UMETA(DisplayName = "撤架机动 / UndeployStance"),
 	SniperKiteRetreat = 4 UMETA(DisplayName = "狙击手风筝后撤 / SniperKiteRetreat"),
 	SniperPanicFire = 5   UMETA(DisplayName = "狙击手贴脸腰射 / SniperPanicFire"),
-	NoTokenGuard = 6      UMETA(DisplayName = "无令牌警戒横移 / NoTokenGuard")
+	NoTokenGuard = 6      UMETA(DisplayName = "无令牌警戒横移 / NoTokenGuard"),
+	PostShotCover = 7     UMETA(DisplayName = "射后缩掩体 / PostShotCover"),
+	FlushGrenade = 8      UMETA(DisplayName = "反掩体投雷 / FlushGrenade"),
+	SummonDrone = 9       UMETA(DisplayName = "召唤无人机 / SummonDrone")
+};
+
+/**
+ * 小队战术角色分工枚举（Phase 3 F.E.A.R. 式小队 AI）
+ */
+UENUM(BlueprintType)
+enum class EBotSquadRole : uint8
+{
+	Auto = 0       UMETA(DisplayName = "自动分配 / Auto"),
+	Anchor = 1     UMETA(DisplayName = "火力锚点 / Anchor"),
+	Flanker = 2    UMETA(DisplayName = "侧翼包抄 / Flanker"),
+	Sniper = 3     UMETA(DisplayName = "远程狙击 / Sniper"),
+	Skirmisher = 4 UMETA(DisplayName = "常规游走 / Skirmisher"),
+	Rusher = 5     UMETA(DisplayName = "近战突击 / Rusher")
+};
+
+/**
+ * 袭扰无人机战术风格（Phase 2：Rusher 快速贴近压迫 / Kiter 拉开绕侧）
+ */
+UENUM(BlueprintType)
+enum class EDroneHarasserStyle : uint8
+{
+	Balanced = 0 UMETA(DisplayName = "均衡 / Balanced"),
+	Rusher = 1   UMETA(DisplayName = "突击压迫 / Rusher"),
+	Kiter = 2    UMETA(DisplayName = "拉距风筝 / Kiter")
+};
+
+/**
+ * 自爆无人机起爆前摇与触发距离原型（Phase 2）
+ */
+UENUM(BlueprintType)
+enum class EKamikazeStagingArchetype : uint8
+{
+	CloseDash = 0    UMETA(DisplayName = "近距急袭 / CloseDash"),
+	LongHighDive = 1 UMETA(DisplayName = "远距高抛 / LongHighDive"),
+	OrbitFeint = 2   UMETA(DisplayName = "迂回游弋 / OrbitFeint")
+};
+
+/**
+ * 自爆蜘蛛视觉/行为变体（Phase 2 D1-A：CPD[3..9] 零 MID 换色）
+ */
+UENUM(BlueprintType)
+enum class ESpiderKamikazeVariant : uint8
+{
+	Standard = 0         UMETA(DisplayName = "标准橙红 / Standard"),
+	InstantLeap = 1      UMETA(DisplayName = "毒绿快跳 / InstantLeap"),
+	InstantProximity = 2 UMETA(DisplayName = "白热短引信 / InstantProximity")
 };
 
 /**

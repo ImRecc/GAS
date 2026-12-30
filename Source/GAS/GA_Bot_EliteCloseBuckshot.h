@@ -6,6 +6,8 @@
 #include "Abilities/GameplayAbility.h"
 #include "GA_Bot_EliteCloseBuckshot.generated.h"
 
+class UAnimMontage;
+
 /**
  * 精英先锋 Murdock 近距震荡散喷技能 (UGA_Bot_EliteCloseBuckshot)
  * 正面 0–320 cm / 0–110° 贴脸压制反制，带击退与单目标封顶伤害。
@@ -68,6 +70,9 @@ private:
 
 	UPROPERTY()
 	TWeakObjectPtr<AActor> LockedTarget;
+
+	UPROPERTY(Transient)
+	TWeakObjectPtr<UAnimMontage> ActiveAbilityMontage;
 
 	FTimerHandle WindupTimerHandle;
 	FTimerHandle RecoveryTimerHandle;

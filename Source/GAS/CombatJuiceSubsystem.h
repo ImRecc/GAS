@@ -34,6 +34,7 @@ public:
 	static constexpr int32 CPD_RimIntensityIndex = 10;
 
 	virtual bool ShouldCreateSubsystem(UObject* Outer) const override;
+	virtual void OnWorldBeginPlay(UWorld& InWorld) override;
 	virtual void Deinitialize() override;
 	virtual void Tick(float DeltaTime) override;
 	virtual TStatId GetStatId() const override;
@@ -57,6 +58,9 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "GAS|Juice|Visual")
 	void TriggerDeathDissolve(AActor* DeadActor, float DurationSec = 0.85f);
+
+	UFUNCTION(BlueprintPure, Category = "GAS|Juice|Visual")
+	bool HasActiveDeathDissolve(const AActor* TargetActor) const;
 
 	UFUNCTION(BlueprintCallable, Category = "GAS|Juice|Visual")
 	void SetWarningPulseCPD(AActor* TargetActor, float PulseAlpha);
@@ -120,6 +124,13 @@ private:
 	void ApplyResolvedTimeDilation();
 	static void WriteActorCPD(AActor* TargetActor, int32 ChannelIndex, float Value);
 	void UpsertCPDAnimation(AActor* TargetActor, int32 ChannelIndex, float DurationSec, float StartValue, float EndValue);
+
+	UFUNCTION()
+	void HandleBusActorDied(AActor* DeadActor, AActor* KillerActor);
+	UFUNCTION()
+	void HandleBusCombatHitOccurred(AActor* InstigatorActor, AActor* VictimActor, bool bIsWeakspot, float EffectiveDamage, bool bVictimDiedNow, FVector HitLocation, FVector HitNormal, EPhysicalSurface VictimSurface);
+	UFUNCTION()
+	void HandleBusWarningPulseRequested(AActor* TargetActor, float PulseAlpha);
 
 	TMap<FName, FTimeDilationLayer> TimeDilationLayers;
 	TArray<FCPDAnimation> ActiveCPDAnims;

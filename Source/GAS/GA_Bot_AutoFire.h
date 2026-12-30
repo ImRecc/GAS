@@ -6,6 +6,8 @@
 #include "Abilities/GameplayAbility.h"
 #include "GA_Bot_AutoFire.generated.h"
 
+class UAnimMontage;
+
 /**
  * 敌怪通用三拍全自动压制射击技能 (UGA_Bot_AutoFire)
  *
@@ -90,6 +92,9 @@ private:
 
 	UPROPERTY()
 	TWeakObjectPtr<AActor> LockedTarget;
+
+	UPROPERTY(Transient)
+	TWeakObjectPtr<UAnimMontage> ActiveAbilityMontage;
 
 	FTimerHandle WindupTimerHandle;
 	FTimerHandle FireLoopTimerHandle;

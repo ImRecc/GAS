@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "GASHUDWidgets.h"
+#include "CombatEventBusSubsystem.h"
 #include "DoomBaseCharacter.h"
 #include "GrappleAnchorSubsystem.h"
 #include "Blueprint/WidgetLayoutLibrary.h"
@@ -670,12 +671,32 @@ void UGASMainHUDWidget::NativeConstruct()
 	LastFallingSpeedZ = 0.0f;
 	CurrentSwayVec = FVector::ZeroVector;
 	SwaySpringState = FVectorSpringState();
+
+	if (UWorld* World = GetWorld())
+	{
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
+		{
+			EventBus->OnVisorImpulseRequested.AddUniqueDynamic(this, &UGASMainHUDWidget::HandleBusVisorImpulse);
+		}
+	}
 }
 
 void UGASMainHUDWidget::NativeDestruct()
 {
+	if (UWorld* World = GetWorld())
+	{
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
+		{
+			EventBus->OnVisorImpulseRequested.RemoveDynamic(this, &UGASMainHUDWidget::HandleBusVisorImpulse);
+		}
+	}
 	ActiveMainHUDWidgets.Remove(this);
 	Super::NativeDestruct();
+}
+
+void UGASMainHUDWidget::HandleBusVisorImpulse(FVector2D LinearVelocityPx, float RollVelocityDeg)
+{
+	AddVisorImpulse(LinearVelocityPx, RollVelocityDeg);
 }
 
 void UGASMainHUDWidget::AddVisorImpulse(FVector2D LinearVelocityPx, float RollVelocityDeg)

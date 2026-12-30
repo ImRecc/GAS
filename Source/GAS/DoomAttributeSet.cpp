@@ -1,8 +1,9 @@
 #include "DoomAttributeSet.h"
 #include "DoomBaseCharacter.h"
-#include "CombatJuiceSubsystem.h"
+#include "AIController.h"
+#include "BrainComponent.h"
+#include "CombatEventBusSubsystem.h"
 #include "EnemyCombatDirector.h"
-#include "GASAudioSubsystem.h"
 #include "GameFramework/Pawn.h"
 #include "GameplayEffectExtension.h"
 #include "GameplayTagsModule.h"
@@ -62,45 +63,54 @@ void UDoomAttributeSet::PostGameplayEffectExecute(const FGameplayEffectModCallba
 					DoomChar->bIsDead = true;
 				}
 
+				// 严格原子清场顺序 1 -> 7：先上锁 State.Dead + 取消全部 GA + 停 AI 大脑 -> 通知音效/导演/总线 -> 再触发死亡表现，绝不覆写长溶解
 				FGameplayTag DeathTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"));
+				UAbilitySystemComponent* OwningASC = OwningActor->FindComponentByClass<UAbilitySystemComponent>();
+				if (OwningASC)
+				{
+					OwningASC->AddLooseGameplayTag(DeathTag);
+					OwningASC->CancelAllAbilities();
+				}
+
 				FGameplayEventData Payload;
 				Payload.Instigator = Data.EffectSpec.GetEffectContext().GetOriginalInstigator();
-				UAbilitySystemBlueprintLibrary::SendGameplayEventToActor(OwningActor, DeathTag, Payload);
-
-				// 直接调用 Character 的死亡实现事件，省去蓝图监听 GameplayEvent 的繁琐
 				AActor* Killer = Payload.Instigator ? const_cast<AActor*>(Payload.Instigator.Get()) : nullptr;
+				UWorld* World = OwningActor->GetWorld();
+				UCombatEventBusSubsystem* EventBus = World ? World->GetSubsystem<UCombatEventBusSubsystem>() : nullptr;
+
 				if (DoomChar)
 				{
-					DoomChar->OnCharacterDeath(Killer);
-					DoomChar->OnCharacterDied.Broadcast(DoomChar, Killer);
-
-					if (UGASAudioSubsystem* AudioSub = OwningActor->GetWorld() ? OwningActor->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
-					{
-						AudioSub->NotifyCombatKill(Killer, OwningActor);
-						AudioSub->StopAllManagedLoopsForActor(OwningActor, 0.1f);
-					}
-
 					if (!DoomChar->IsPlayerControlled())
 					{
-						if (UEnemyCombatDirector* Director = OwningActor->GetWorld() ? OwningActor->GetWorld()->GetSubsystem<UEnemyCombatDirector>() : nullptr)
+						if (AAIController* AIC = Cast<AAIController>(DoomChar->GetController()))
+						{
+							AIC->StopMovement();
+							AIC->ClearFocus(EAIFocusPriority::Gameplay);
+							if (UBrainComponent* Brain = AIC->GetBrainComponent())
+							{
+								Brain->StopLogic(TEXT("ActorDied"));
+							}
+						}
+						DoomChar->ClearPostShotCoverWindow();
+						if (UEnemyCombatDirector* Director = World ? World->GetSubsystem<UEnemyCombatDirector>() : nullptr)
 						{
 							Director->NotifyAllyDied(OwningActor);
 						}
-						if (UCombatJuiceSubsystem* JuiceSub = OwningActor->GetWorld() ? OwningActor->GetWorld()->GetSubsystem<UCombatJuiceSubsystem>() : nullptr)
-						{
-							JuiceSub->TriggerDeathDissolve(DoomChar, 0.85f);
-							if (const APawn* KillerPawn = Cast<APawn>(Killer); KillerPawn && KillerPawn->IsPlayerControlled())
-							{
-								JuiceSub->TriggerHitstop(0.045f, 0.06f);
-							}
-						}
+					}
+
+					UAbilitySystemBlueprintLibrary::SendGameplayEventToActor(OwningActor, DeathTag, Payload);
+					DoomChar->OnCharacterDeath(Killer);
+					DoomChar->OnCharacterDied.Broadcast(DoomChar, Killer);
+
+					// 最后广播 EventBus::OnActorDied，确保 PrepareUnifiedDeath 已先启动 Masked 溶解（Audio/Juice 单向订阅处理）
+					if (EventBus)
+					{
+						EventBus->BroadcastActorDied(DoomChar, Killer);
 					}
 				}
-
-				// 将 State.Dead 挂载到 ASC 上作为物理门锁标签
-				if (UAbilitySystemComponent* ASC = OwningActor->FindComponentByClass<UAbilitySystemComponent>())
+				else
 				{
-					ASC->AddLooseGameplayTag(DeathTag);
+					UAbilitySystemBlueprintLibrary::SendGameplayEventToActor(OwningActor, DeathTag, Payload);
 				}
 			}
 		}
@@ -110,12 +120,12 @@ void UDoomAttributeSet::PostGameplayEffectExecute(const FGameplayEffectModCallba
 		{
 			if (OwningPawn->IsPlayerControlled())
 			{
-				if (UGASAudioSubsystem* AudioSub = OwningPawn->GetWorld() ? OwningPawn->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+				if (UCombatEventBusSubsystem* EventBus = OwningPawn->GetWorld() ? OwningPawn->GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
 				{
 					const float MaxHp = FMath::Max(1.0f, GetMaxHealth());
 					const float CurHp = GetHealth();
 					const bool bLowHealth = (CurHp > 0.0f) && ((CurHp / MaxHp) < 0.30f);
-					AudioSub->SetMusicMuffled(bLowHealth, FName(TEXT("LowHealth")));
+					EventBus->BroadcastPlayerLowHealthChanged(bLowHealth);
 				}
 			}
 		}

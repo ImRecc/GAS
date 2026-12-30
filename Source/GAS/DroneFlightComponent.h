@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "Data/AeonixTypes.h"
+#include "EnemyMovesetData.h"
 #include "Pathfinding/AeonixNavigationPath.h"
 #include "DroneFlightComponent.generated.h"
 
@@ -194,27 +195,86 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Spawn")
 	float InitialLiftHeightCm = 280.0f;
 
+	// --- 袭扰风格与反掩体抢位 (Phase 2) ---
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Style")
+	EDroneHarasserStyle HarasserStyle = EDroneHarasserStyle::Balanced;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Style")
+	bool bRandomizeHarasserStyleOnBeginPlay = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Style", meta = (ClampMin = "0.10"))
+	float AntiCoverFlushNoLOSSec = 0.35f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Style", meta = (ClampMin = "0.20"))
+	float AntiCoverFlushCooldownSec = 0.90f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Style", meta = (ClampMin = "0.80"))
+	float RusherSpeedMultiplier = 1.22f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Style", meta = (ClampMin = "0.80"))
+	float KiterSpeedMultiplier = 1.12f;
+
+	// --- 自爆无人机前置机动原型 (Phase 2) ---
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Kamikaze")
+	bool bIsKamikazeDrone = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Kamikaze")
+	EKamikazeStagingArchetype KamikazeArchetype = EKamikazeStagingArchetype::CloseDash;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Kamikaze")
+	bool bRandomizeKamikazeArchetype = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Kamikaze", meta = (ClampMin = "200.0"))
+	float CloseDashMinDistCm = 450.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Kamikaze", meta = (ClampMin = "200.0"))
+	float CloseDashMaxDistCm = 850.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Kamikaze", meta = (ClampMin = "400.0"))
+	float LongDiveMinDistCm = 1100.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Kamikaze", meta = (ClampMin = "500.0"))
+	float LongDiveMaxDistCm = 1800.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Kamikaze", meta = (ClampMin = "0.2"))
+	float OrbitFeintMinSec = 1.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Kamikaze", meta = (ClampMin = "0.2"))
+	float OrbitFeintMaxSec = 3.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Kamikaze", meta = (ClampMin = "400.0"))
+	float OrbitFeintRadiusCm = 1150.0f;
+
 	// --- 无人机 3D 音效调制 ---
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio")
 	bool bEnableDroneAudio = true;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.5", ClampMax = "2.0"))
-	float HoverPitchMin = 0.85f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio")
+	FName HoverSpeedParamName = FName(TEXT("SpeedNorm"));
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.5", ClampMax = "2.0"))
-	float HoverPitchMax = 1.48f;
+	float HoverPitchMin = 0.90f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.5", ClampMax = "2.0"))
+	float HoverPitchMax = 1.28f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.0", ClampMax = "2.5"))
-	float HoverVolumeMin = 0.95f;
+	float HoverVolumeMin = 0.65f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.0", ClampMax = "2.5"))
-	float HoverVolumeMax = 1.50f;
+	float HoverVolumeMax = 0.95f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "200.0", ClampMax = "20000.0"))
 	float HoverLowPassMinHz = 2800.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "200.0", ClampMax = "20000.0"))
 	float HoverLowPassMaxHz = 19500.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "20.0", ClampMax = "175.0"))
+	float ServoTurnAngleThresholdDeg = 75.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.05", ClampMax = "2.0"))
+	float ServoPulseVolumeScale = 0.55f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "20.0"))
 	float ServoYawRateThresholdDeg = 55.0f;
@@ -226,7 +286,7 @@ public:
 	float ServoVerticalDeltaThreshold = 120.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio", meta = (ClampMin = "0.15"))
-	float ServoPulseCooldownSec = 0.42f;
+	float ServoPulseCooldownSec = 1.25f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Audio")
 	bool bTriggerThreatDuckOnCloseApproach = false;
@@ -291,6 +351,33 @@ public:
 	bool RequestNewOverheadSlot(AActor* TargetActor);
 
 	UFUNCTION(BlueprintCallable, Category = "Drone|Flight")
+	bool RequestAntiCoverFlushSlot(AActor* TargetActor);
+
+	UFUNCTION(BlueprintCallable, Category = "Drone|Style")
+	void SetHarasserStyle(EDroneHarasserStyle NewStyle);
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Style")
+	EDroneHarasserStyle GetHarasserStyle() const { return HarasserStyle; }
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Style")
+	float GetLocalNoLOSSeconds() const { return LocalNoLOSSeconds; }
+
+	UFUNCTION(BlueprintCallable, Category = "Drone|Kamikaze")
+	void SetKamikazeArchetype(EKamikazeStagingArchetype NewArchetype);
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Kamikaze")
+	EKamikazeStagingArchetype GetKamikazeArchetype() const { return KamikazeArchetype; }
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Kamikaze")
+	float GetOrbitFeintRemainingSec() const { return OrbitFeintRemainingSec; }
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Kamikaze")
+	float GetActiveKamikazeTriggerDistCm() const { return ActiveKamikazeTriggerDistCm; }
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Kamikaze")
+	bool IsReadyToTriggerKamikazeDiveAtDistance(float Distance2D) const;
+
+	UFUNCTION(BlueprintCallable, Category = "Drone|Flight")
 	void BeginFallbackOrbit(AActor* OrbitCenterActor = nullptr);
 
 	UFUNCTION(BlueprintCallable, Category = "Drone|Flight")
@@ -317,6 +404,14 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "Drone|Flight")
 	bool IsExternalFlightOverrideActive() const { return bExternalFlightOverride; }
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Flight")
+	bool IsAeonixPathPending() const { return bAeonixPathPending; }
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Flight")
+	FVector GetCurrentGoalLocation() const { return GoalLocation; }
+
+	const TArray<FVector>& GetAeonixWaypoints() const { return AeonixWaypoints; }
 
 protected:
 	virtual void BeginPlay() override;
@@ -357,6 +452,7 @@ private:
 	int32 CurrentWaypointIndex = 0;
 	FVector LastAeonixGoal = FVector::ZeroVector;
 	float AeonixRepathCooldownSec = 0.0f;
+	float AeonixPendingElapsedSec = 0.0f;
 	bool bAeonixPathPending = false;
 
 	EDroneFlightMode CurrentMode = EDroneFlightMode::Idle;
@@ -375,9 +471,16 @@ private:
 	float SlotCommitRemainingSec = 0.0f;
 
 	float LosCheckAccumSec = 0.0f;
+	float LocalNoLOSSeconds = 0.0f;
+	float AntiCoverFlushCooldownRemaining = 0.0f;
 	bool bPrevHadTargetLOS = true;
 	float BurstRemainingSec = 0.0f;
 	float CurrentDynamicSpeed = 780.0f;
+
+	float ActiveKamikazeTriggerDistCm = 1200.0f;
+	float OrbitFeintRemainingSec = 0.0f;
+	float FeintDirSign = 1.0f;
+	float FeintAltWavePhase = 0.0f;
 
 	float NextJukeCountdown = 2.0f;
 	float ActiveJukeElapsed = 0.0f;

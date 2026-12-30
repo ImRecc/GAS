@@ -67,7 +67,11 @@ enum class EGASFeedbackEvent : uint8
 	BotBark_SpotPlayer	UMETA(DisplayName = "Bot Bark - Spot Player (3D 遇敌发现语音)"),
 	BotBark_AllyDown	UMETA(DisplayName = "Bot Bark - Ally Down (3D 队友阵亡语音)"),
 	BotBark_SniperLock	UMETA(DisplayName = "Bot Bark - Sniper Lock (3D 狙击锁定语音)"),
-	BotBark_FlankOrDeploy UMETA(DisplayName = "Bot Bark - Flank or Deploy (3D 包抄/架设语音)")
+	BotBark_FlankOrDeploy UMETA(DisplayName = "Bot Bark - Flank or Deploy (3D 包抄/架设语音)"),
+	BotBark_ThrowGrenade UMETA(DisplayName = "Bot Bark - Throw Grenade (3D 扔雷驱赶语音)"),
+	BotBark_SummonDrone  UMETA(DisplayName = "Bot Bark - Summon Drone (3D 召唤无人机语音)"),
+	BotBark_Flanking     UMETA(DisplayName = "Bot Bark - Flanking (3D 侧翼包抄语音)"),
+	BotBark_Advancing    UMETA(DisplayName = "Bot Bark - Advancing on LKP (3D 推进压迫语音)")
 };
 
 /**

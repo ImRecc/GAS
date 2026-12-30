@@ -390,6 +390,9 @@ public:
 
 	static void TriggerVisorImpulseForWorld(const UWorld* World, FVector2D LinearVelocityPx, float RollVelocityDeg = 0.0f);
 
+	UFUNCTION()
+	void HandleBusVisorImpulse(FVector2D LinearVelocityPx, float RollVelocityDeg);
+
 	// --- 外环头盔惯性弹簧晃动（绝对不晃动中心准星） ---
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD|VisorSway")
 	bool bEnableHUDSway = true;

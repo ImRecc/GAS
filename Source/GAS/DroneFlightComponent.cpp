@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "DroneFlightComponent.h"
+#include "VisualLogger/VisualLogger.h"
 
 #include "AIController.h"
 #include "AbilitySystemBlueprintLibrary.h"
@@ -15,7 +16,8 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "FPSAnimFunctionLibrary.h"
-#include "GASAudioSubsystem.h"
+#include "CombatEventBusSubsystem.h"
+#include "GASCoreAssetSettings.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameplayTagContainer.h"
@@ -126,12 +128,26 @@ void UDroneFlightComponent::BeginPlay()
 		CurrentMode = EDroneFlightMode::MoveToGoal;
 	}
 
+	if (bIsKamikazeDrone)
+	{
+		if (bRandomizeKamikazeArchetype)
+		{
+			const int32 Roll = FMath::RandRange(0, 2);
+			KamikazeArchetype = static_cast<EKamikazeStagingArchetype>(Roll);
+		}
+		SetKamikazeArchetype(KamikazeArchetype);
+	}
+	else if (bRandomizeHarasserStyleOnBeginPlay)
+	{
+		HarasserStyle = FMath::RandBool() ? EDroneHarasserStyle::Rusher : EDroneHarasserStyle::Kiter;
+	}
+
 	if (bEnableDroneAudio && Owner)
 	{
-		if (UGASAudioSubsystem* AudioSub = GetWorld() ? GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+		if (UCombatEventBusSubsystem* EventBus = GetWorld() ? GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
 		{
-			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneStart, Owner->GetActorLocation(), Owner, 1.0f, FMath::FRandRange(0.95f, 1.06f));
-			AudioSub->StartManagedLoop(Owner, EGASFeedbackEvent::DroneHoverLoop, DroneAudioConstants::HoverLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.20f, 1.05f);
+			EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::DroneStart, Owner->GetActorLocation(), Owner, 0.85f, FMath::FRandRange(0.95f, 1.06f));
+			EventBus->BroadcastManagedLoop(Owner, true, EGASFeedbackEvent::DroneHoverLoop, DroneAudioConstants::HoverLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.20f, 0.85f);
 		}
 	}
 }
@@ -150,9 +166,9 @@ void UDroneFlightComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 			{
 				Director->ReleaseDroneOverheadSlot(Owner);
 			}
-			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+			if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 			{
-				AudioSub->StopManagedLoop(Owner, DroneAudioConstants::HoverLoopKey, 0.12f);
+				EventBus->BroadcastManagedLoop(Owner, false, EGASFeedbackEvent::None, DroneAudioConstants::HoverLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.12f, 1.0f);
 			}
 		}
 	}
@@ -183,9 +199,9 @@ void UDroneFlightComponent::HandleDroneDeathPresentation(AActor* KillerActor)
 		{
 			Director->ReleaseDroneOverheadSlot(Owner);
 		}
-		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 		{
-			AudioSub->StopManagedLoop(Owner, DroneAudioConstants::HoverLoopKey, 0.0f);
+			EventBus->BroadcastManagedLoop(Owner, false, EGASFeedbackEvent::None, DroneAudioConstants::HoverLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.0f, 1.0f);
 		}
 
 		// 隐藏机身与挂载部件，干净切换至空中爆炸特效
@@ -209,7 +225,10 @@ void UDroneFlightComponent::HandleDroneDeathPresentation(AActor* KillerActor)
 			UNiagaraSystem* VFX = ShotDownExplosionVFX.Get();
 			if (!VFX)
 			{
-				VFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_GAS_KamikazeExplode_Air.NS_GAS_KamikazeExplode_Air"));
+				if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+				{
+					VFX = CoreAssets->DefaultKamikazeExplodeAirVFX.LoadSynchronous();
+				}
 			}
 			if (VFX)
 			{
@@ -236,15 +255,18 @@ void UDroneFlightComponent::HandleDroneDeathPresentation(AActor* KillerActor)
 				ShotDownFlashLifeTime
 			);
 
-			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+			if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 			{
-				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneDeathExplode, Center, Owner, 1.30f, FMath::FRandRange(0.94f, 1.06f));
+				EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::DroneDeathExplode, Center, Owner, 1.30f, FMath::FRandRange(0.94f, 1.06f));
 			}
 
 			TSubclassOf<UCameraShakeBase> ShakeClass = ShotDownCameraShakeClass;
 			if (!ShakeClass)
 			{
-				ShakeClass = LoadClass<UCameraShakeBase>(nullptr, TEXT("/Game/Core/Feedback/cameraShake/CS_Explosion.CS_Explosion_C"));
+				if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+				{
+					ShakeClass = CoreAssets->DefaultExplosionCameraShakeClass.LoadSynchronous();
+				}
 			}
 			if (ShakeClass)
 			{
@@ -279,6 +301,11 @@ void UDroneFlightComponent::SetVisualTiltComponent(USceneComponent* InVisualComp
 
 void UDroneFlightComponent::SetFlightGoalLocation(FVector WorldLocation, float OptionalAcceptanceRadius)
 {
+	if (FVector::DistSquared(GoalLocation, WorldLocation) > FMath::Square(220.0f))
+	{
+		AeonixWaypoints.Reset();
+		CurrentWaypointIndex = 0;
+	}
 	GoalLocation = WorldLocation;
 	ActiveAcceptanceRadius = (OptionalAcceptanceRadius > 0.0f) ? OptionalAcceptanceRadius : ArrivalRadius;
 	CurrentMode = EDroneFlightMode::MoveToGoal;
@@ -287,9 +314,132 @@ void UDroneFlightComponent::SetFlightGoalLocation(FVector WorldLocation, float O
 
 void UDroneFlightComponent::SetChaseTarget(AActor* TargetActor, float DesiredStandOffDistance)
 {
+	if (ChaseOrOrbitTarget.Get() != TargetActor)
+	{
+		AeonixWaypoints.Reset();
+		CurrentWaypointIndex = 0;
+	}
 	ChaseOrOrbitTarget = TargetActor;
 	ChaseStandOffDistance = FMath::Max(60.0f, DesiredStandOffDistance);
-	CurrentMode = IsValid(TargetActor) ? EDroneFlightMode::ChaseTarget : EDroneFlightMode::Idle;
+
+	if (!IsValid(TargetActor))
+	{
+		CurrentMode = EDroneFlightMode::Idle;
+		return;
+	}
+
+	if (bIsKamikazeDrone && KamikazeArchetype == EKamikazeStagingArchetype::OrbitFeint && OrbitFeintRemainingSec > 0.0f)
+	{
+		CurrentMode = EDroneFlightMode::OrbitTarget;
+		return;
+	}
+
+	if (!bIsKamikazeDrone && HarasserStyle == EDroneHarasserStyle::Kiter)
+	{
+		if (AActor* Owner = GetOwner())
+		{
+			if (FVector::Dist2D(Owner->GetActorLocation(), TargetActor->GetActorLocation()) <= 1450.0f)
+			{
+				RequestNewOverheadSlot(TargetActor);
+				return;
+			}
+		}
+	}
+
+	CurrentMode = EDroneFlightMode::ChaseTarget;
+}
+
+void UDroneFlightComponent::SetHarasserStyle(EDroneHarasserStyle NewStyle)
+{
+	HarasserStyle = NewStyle;
+}
+
+void UDroneFlightComponent::SetKamikazeArchetype(EKamikazeStagingArchetype NewArchetype)
+{
+	KamikazeArchetype = NewArchetype;
+	FeintDirSign = FMath::RandBool() ? 1.0f : -1.0f;
+	FeintAltWavePhase = FMath::FRandRange(0.0f, 2.0f * PI);
+
+	switch (NewArchetype)
+	{
+	case EKamikazeStagingArchetype::CloseDash:
+		ActiveKamikazeTriggerDistCm = FMath::FRandRange(FMath::Min(CloseDashMinDistCm, CloseDashMaxDistCm), FMath::Max(CloseDashMinDistCm, CloseDashMaxDistCm));
+		OrbitFeintRemainingSec = 0.0f;
+		break;
+	case EKamikazeStagingArchetype::LongHighDive:
+		ActiveKamikazeTriggerDistCm = FMath::FRandRange(FMath::Min(LongDiveMinDistCm, LongDiveMaxDistCm), FMath::Max(LongDiveMinDistCm, LongDiveMaxDistCm));
+		OrbitFeintRemainingSec = 0.0f;
+		break;
+	case EKamikazeStagingArchetype::OrbitFeint:
+		ActiveKamikazeTriggerDistCm = 1850.0f;
+		OrbitFeintRemainingSec = FMath::FRandRange(FMath::Min(OrbitFeintMinSec, OrbitFeintMaxSec), FMath::Max(OrbitFeintMinSec, OrbitFeintMaxSec));
+		break;
+	default:
+		ActiveKamikazeTriggerDistCm = 1100.0f;
+		OrbitFeintRemainingSec = 0.0f;
+		break;
+	}
+}
+
+bool UDroneFlightComponent::IsReadyToTriggerKamikazeDiveAtDistance(float Distance2D) const
+{
+	if (!bIsKamikazeDrone)
+	{
+		return true;
+	}
+	if (KamikazeArchetype == EKamikazeStagingArchetype::OrbitFeint)
+	{
+		return OrbitFeintRemainingSec <= 0.0f && Distance2D <= 1900.0f;
+	}
+	return Distance2D <= ActiveKamikazeTriggerDistCm;
+}
+
+bool UDroneFlightComponent::RequestAntiCoverFlushSlot(AActor* TargetActor)
+{
+	AActor* Owner = GetOwner();
+	UWorld* World = GetWorld();
+	if (!Owner || !World || bExternalFlightOverride || !IsValid(TargetActor))
+	{
+		return false;
+	}
+
+	UEnemyCombatDirector* Director = World->GetSubsystem<UEnemyCombatDirector>();
+	if (!Director)
+	{
+		return false;
+	}
+
+	FVector SlotPos;
+	bool bDeferred = false;
+	if (Director->RequestDroneFlushOrOverheadSlot(
+		Owner,
+		TargetActor,
+		HarasserStyle,
+		true,
+		OverheadSlotMinRadius,
+		OverheadSlotMaxRadius,
+		OverheadSlotMinHeight,
+		OverheadSlotMaxHeight,
+		SlotPos,
+		bDeferred))
+	{
+		ChaseOrOrbitTarget = TargetActor;
+		AeonixWaypoints.Reset();
+		CurrentWaypointIndex = 0;
+		SetFlightGoalLocation(SlotPos, ArrivalRadius);
+		SlotCommitRemainingSec = 1.1f;
+		BurstRemainingSec = FMath::Max(BurstRemainingSec, BurstDurationSec * 1.4f);
+		AntiCoverFlushCooldownRemaining = AntiCoverFlushCooldownSec;
+		SlotRepickCountdown = FMath::FRandRange(OverheadSlotRepickIntervalSec * 0.7f, OverheadSlotRepickIntervalSec * 1.1f);
+		UE_VLOG_SEGMENT(Owner, LogGASAI, Log, Owner->GetActorLocation(), SlotPos, FColor::Cyan, TEXT("Drone AntiCover Flush Slot"));
+		return true;
+	}
+
+	if (!bDeferred)
+	{
+		AntiCoverFlushCooldownRemaining = 0.45f;
+	}
+	return false;
 }
 
 bool UDroneFlightComponent::RequestNewOverheadSlot(AActor* TargetActor)
@@ -333,20 +483,23 @@ bool UDroneFlightComponent::RequestNewOverheadSlot(AActor* TargetActor)
 	}
 
 	FVector SlotPos;
-	if (Director->RequestDroneOverheadSlot(
+	bool bDeferred = false;
+	if (Director->RequestDroneFlushOrOverheadSlot(
 		Owner,
 		TargetActor,
+		HarasserStyle,
+		false,
 		OverheadSlotMinRadius,
 		OverheadSlotMaxRadius,
 		OverheadSlotMinHeight,
 		OverheadSlotMaxHeight,
-		SlotPos))
+		SlotPos,
+		bDeferred))
 	{
 		ChaseOrOrbitTarget = TargetActor;
 		SetFlightGoalLocation(SlotPos, ArrivalRadius);
 		SlotCommitRemainingSec = SlotCommitDurationSec;
 		SlotRepickCountdown = FMath::FRandRange(OverheadSlotRepickIntervalSec * 0.75f, OverheadSlotRepickIntervalSec * 1.25f);
-		TriggerServoPulseSFX(World, Owner->GetActorLocation());
 		return true;
 	}
 
@@ -379,10 +532,6 @@ void UDroneFlightComponent::StopFlightMovement()
 	if (UCharacterMovementComponent* CMC = OwnerCMC.Get())
 	{
 		CMC->StopMovementImmediately();
-	}
-	if (AActor* Owner = GetOwner())
-	{
-		TriggerServoPulseSFX(GetWorld(), Owner->GetActorLocation());
 	}
 }
 
@@ -429,8 +578,8 @@ void UDroneFlightComponent::SetHoverAudioSuppressedForDive(bool bSuppressed, boo
 	{
 		return;
 	}
-	UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>();
-	if (!AudioSub)
+	UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>();
+	if (!EventBus)
 	{
 		return;
 	}
@@ -438,16 +587,16 @@ void UDroneFlightComponent::SetHoverAudioSuppressedForDive(bool bSuppressed, boo
 	{
 		if (bHardCut)
 		{
-			AudioSub->StopManagedLoop(Owner, DroneAudioConstants::HoverLoopKey, 0.0f);
+			EventBus->BroadcastManagedLoop(Owner, false, EGASFeedbackEvent::None, DroneAudioConstants::HoverLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.0f, 1.0f);
 		}
 		else
 		{
-			AudioSub->SetManagedLoopPitchAndVolume(Owner, DroneAudioConstants::HoverLoopKey, 0.90f, 0.22f, 0.12f);
+			EventBus->BroadcastManagedLoopModulation(Owner, DroneAudioConstants::HoverLoopKey, HoverSpeedParamName, 0.0f, 0.90f, 0.22f, -1.0f);
 		}
 	}
-	else if (bEnableDroneAudio && !AudioSub->IsManagedLoopActive(Owner, DroneAudioConstants::HoverLoopKey))
+	else if (bEnableDroneAudio)
 	{
-		AudioSub->StartManagedLoop(Owner, EGASFeedbackEvent::DroneHoverLoop, DroneAudioConstants::HoverLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.12f, 1.0f);
+		EventBus->BroadcastManagedLoop(Owner, true, EGASFeedbackEvent::DroneHoverLoop, DroneAudioConstants::HoverLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.12f, 0.85f);
 	}
 }
 
@@ -457,23 +606,40 @@ void UDroneFlightComponent::TriggerServoPulseSFX(UWorld* World, const FVector& O
 	{
 		return;
 	}
+	AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return;
+	}
 	const double Now = World->GetTimeSeconds();
 	if ((Now - LastServoPulseWorldTime) < static_cast<double>(ServoPulseCooldownSec))
 	{
 		return;
 	}
-	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 	{
 		LastServoPulseWorldTime = Now;
-		AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneServoPulse, Origin, GetOwner(), 1.15f, FMath::FRandRange(0.92f, 1.12f));
+		EventBus->BroadcastSurfaceFeedback(
+			EGASFeedbackEvent::DroneServoPulse,
+			EPhysicalSurface::SurfaceType_Default,
+			Origin,
+			FVector::UpVector,
+			Owner,
+			ServoPulseVolumeScale,
+			FMath::FRandRange(0.95f, 1.06f),
+			Owner->GetRootComponent()
+		);
 	}
 }
 
 void UDroneFlightComponent::HandleAeonixPathComplete(EAeonixPathFindStatus PathFindStatus)
 {
 	bAeonixPathPending = false;
+	AeonixPendingElapsedSec = 0.0f;
 	if (PathFindStatus != EAeonixPathFindStatus::Complete)
 	{
+		AeonixWaypoints.Reset();
+		CurrentWaypointIndex = 0;
 		return;
 	}
 
@@ -508,13 +674,17 @@ void UDroneFlightComponent::RequestAeonixPathTo(UWorld* World, const FVector& Or
 	}
 
 	UAeonixSubsystem* AeonixSub = World->GetSubsystem<UAeonixSubsystem>();
-	if (!AeonixSub || AeonixSub->GetVolumeForPosition(Origin) == nullptr)
+	if (!AeonixSub
+		|| AeonixSub->GetVolumeForAgent(AeonixNavAgent) == nullptr
+		|| AeonixSub->GetVolumeForPosition(Origin) == nullptr
+		|| AeonixSub->GetVolumeForPosition(Destination) == nullptr)
 	{
 		return;
 	}
 
 	LastAeonixGoal = Destination;
 	AeonixRepathCooldownSec = AeonixRepathIntervalSec;
+	AeonixPendingElapsedSec = 0.0f;
 	bAeonixPathPending = true;
 
 	FAeonixPathFindRequestCompleteDelegate& Delegate = AeonixSub->FindPathAsyncAgent(AeonixNavAgent, Destination, ActiveAeonixPath);
@@ -566,6 +736,16 @@ void UDroneFlightComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 	AeonixRepathCooldownSec = FMath::Max(0.0f, AeonixRepathCooldownSec - DeltaTime);
 	SlotCommitRemainingSec = FMath::Max(0.0f, SlotCommitRemainingSec - DeltaTime);
 	BurstRemainingSec = FMath::Max(0.0f, BurstRemainingSec - DeltaTime);
+	AntiCoverFlushCooldownRemaining = FMath::Max(0.0f, AntiCoverFlushCooldownRemaining - DeltaTime);
+	if (bAeonixPathPending)
+	{
+		AeonixPendingElapsedSec += DeltaTime;
+		if (AeonixPendingElapsedSec >= 2.0f)
+		{
+			bAeonixPathPending = false;
+			AeonixPendingElapsedSec = 0.0f;
+		}
+	}
 
 	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Owner))
 	{
@@ -626,10 +806,30 @@ void UDroneFlightComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 	// 1. 距离自适应飞行包线（远距高飞加速，近距压低可控）
 	const float DistToTarget2D = bHasLookTarget ? FVector::Dist2D(Origin, LookTargetLoc) : 900.0f;
 	const float FarAlpha = FMath::Clamp((DistToTarget2D - NearDistanceCm) / FMath::Max(100.0f, FarDistanceCm - NearDistanceCm), 0.0f, 1.0f);
-	const float AdaptiveSpeed = FMath::Lerp(NearCruiseSpeed, FarCruiseSpeed, FarAlpha);
+	float AdaptiveSpeed = FMath::Lerp(NearCruiseSpeed, FarCruiseSpeed, FarAlpha);
 	const float AdaptiveDesiredHeight = FMath::Lerp(NearDesiredHeightCm, FarDesiredHeightCm, FarAlpha);
 
-	// 2. 目标 LOS 变化检测（刚绕出掩体恢复视野 -> 触发弹出爆发加速！）
+	if (!bIsKamikazeDrone)
+	{
+		if (HarasserStyle == EDroneHarasserStyle::Rusher)
+		{
+			AdaptiveSpeed *= RusherSpeedMultiplier;
+		}
+		else if (HarasserStyle == EDroneHarasserStyle::Kiter)
+		{
+			AdaptiveSpeed *= KiterSpeedMultiplier;
+		}
+	}
+	else if (KamikazeArchetype == EKamikazeStagingArchetype::OrbitFeint && OrbitFeintRemainingSec > 0.0f && bHasLookTarget && DistToTarget2D <= 2100.0f)
+	{
+		OrbitFeintRemainingSec = FMath::Max(0.0f, OrbitFeintRemainingSec - DeltaTime);
+		if (OrbitFeintRemainingSec <= 0.0f)
+		{
+			BurstRemainingSec = FMath::Max(BurstRemainingSec, BurstDurationSec);
+		}
+	}
+
+	// 2. 目标 LOS 变化检测（刚绕出掩体恢复视野 -> 爆发加速；失视野 > 0.35s -> 反掩体高顶角抢位）
 	if (bHasLookTarget)
 	{
 		LosCheckAccumSec += DeltaTime;
@@ -640,13 +840,24 @@ void UDroneFlightComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 			LosParams.AddIgnoredActor(FocusActor);
 			FHitResult LosHit;
 			const bool bCurHasLOS = !World->LineTraceSingleByChannel(LosHit, Origin, LookTargetLoc + FVector(0.0f, 0.0f, 45.0f), ECC_Visibility, LosParams);
-			if (!bPrevHadTargetLOS && bCurHasLOS)
+			if (bCurHasLOS)
 			{
-				BurstRemainingSec = BurstDurationSec;
-				TriggerServoPulseSFX(World, Origin);
+				LocalNoLOSSeconds = 0.0f;
+				if (!bPrevHadTargetLOS)
+				{
+					BurstRemainingSec = BurstDurationSec;
+				}
+			}
+			else
+			{
+				LocalNoLOSSeconds += 0.15f;
 			}
 			bPrevHadTargetLOS = bCurHasLOS;
 		}
+	}
+	else
+	{
+		LocalNoLOSSeconds = 0.0f;
 	}
 
 	const float BurstScale = (BurstRemainingSec > 0.0f) ? BurstSpeedMultiplier : 1.0f;
@@ -654,10 +865,14 @@ void UDroneFlightComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 
 	if (!bIsStaggered)
 	{
-		if (CurrentMode == EDroneFlightMode::Idle && IsValid(FocusActor))
+		if (!bIsKamikazeDrone && IsValid(FocusActor) && LocalNoLOSSeconds >= AntiCoverFlushNoLOSSec && AntiCoverFlushCooldownRemaining <= 0.0f)
+		{
+			RequestAntiCoverFlushSlot(FocusActor);
+		}
+		else if (CurrentMode == EDroneFlightMode::Idle && IsValid(FocusActor))
 		{
 			SlotRepickCountdown -= DeltaTime;
-			if (SlotRepickCountdown <= 0.0f)
+			if (!bPrevHadTargetLOS || SlotRepickCountdown <= 0.0f)
 			{
 				RequestNewOverheadSlot(FocusActor);
 			}
@@ -680,7 +895,7 @@ void UDroneFlightComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 			{
 				CurrentMode = EDroneFlightMode::Idle;
 				SlotCommitRemainingSec = 0.0f;
-				SlotRepickCountdown = FMath::FRandRange(1.4f, OverheadSlotRepickIntervalSec);
+				SlotRepickCountdown = FMath::FRandRange(0.6f, 1.4f);
 			}
 			break;
 		}
@@ -710,12 +925,24 @@ void UDroneFlightComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 				CurrentMode = EDroneFlightMode::Idle;
 				break;
 			}
-			OrbitAngleRad += FMath::DegreesToRadians(FallbackOrbitAngularSpeedDeg) * DeltaTime;
-			const FVector OrbitOffset(
-				FMath::Cos(OrbitAngleRad) * FallbackOrbitRadius,
-				FMath::Sin(OrbitAngleRad) * FallbackOrbitRadius,
-				FMath::Min(AdaptiveDesiredHeight * 0.85f, MaxHeightAboveTargetCm));
-			RawFinalGoal = Target->GetActorLocation() + OrbitOffset;
+			if (bIsKamikazeDrone && KamikazeArchetype == EKamikazeStagingArchetype::OrbitFeint)
+			{
+				FeintAltWavePhase += DeltaTime * 1.9f;
+				OrbitAngleRad += FMath::DegreesToRadians(FallbackOrbitAngularSpeedDeg * 1.25f) * FeintDirSign * DeltaTime;
+				const float FeintR = OrbitFeintRadiusCm + 220.0f * FMath::Sin(FeintAltWavePhase * 1.3f);
+				const float FeintH = FMath::Min(AdaptiveDesiredHeight + 140.0f * FMath::Cos(FeintAltWavePhase), MaxHeightAboveTargetCm);
+				const FVector OrbitOffset(FMath::Cos(OrbitAngleRad) * FeintR, FMath::Sin(OrbitAngleRad) * FeintR, FeintH);
+				RawFinalGoal = Target->GetActorLocation() + OrbitOffset;
+			}
+			else
+			{
+				OrbitAngleRad += FMath::DegreesToRadians(FallbackOrbitAngularSpeedDeg) * DeltaTime;
+				const FVector OrbitOffset(
+					FMath::Cos(OrbitAngleRad) * FallbackOrbitRadius,
+					FMath::Sin(OrbitAngleRad) * FallbackOrbitRadius,
+					FMath::Min(AdaptiveDesiredHeight * 0.85f, MaxHeightAboveTargetCm));
+				RawFinalGoal = Target->GetActorLocation() + OrbitOffset;
+			}
 			bHasMoveGoal = FVector::Dist(Origin, RawFinalGoal) > 30.0f;
 			LookTargetLoc = Target->GetActorLocation();
 			bHasLookTarget = true;
@@ -794,7 +1021,7 @@ void UDroneFlightComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 				{
 					const float TurnAlpha = FMath::Clamp((TurnAngleDeg - TurnBrakeStartAngleDeg) / 70.0f, 0.0f, 1.0f);
 					TurnBrakeScale = FMath::Lerp(1.0f, MinTurnBrakeScale, TurnAlpha);
-					if (TurnAlpha > 0.45f)
+					if (TurnAngleDeg >= ServoTurnAngleThresholdDeg && CMC->Velocity.Size() > 280.0f)
 					{
 						TriggerServoPulseSFX(World, Origin);
 					}
@@ -829,36 +1056,22 @@ void UDroneFlightComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 		if (AudioModulationAccumSec >= 0.10f)
 		{
 			AudioModulationAccumSec = 0.0f;
-			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+			if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 			{
-				if (!bSuppressHoverForDive && !AudioSub->IsManagedLoopActive(Owner, DroneAudioConstants::HoverLoopKey))
-				{
-					AudioSub->StartManagedLoop(Owner, EGASFeedbackEvent::DroneHoverLoop, DroneAudioConstants::HoverLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.15f, 1.0f);
-				}
-
 				const float Speed = CMC->Velocity.Size();
-				const float SpeedAlpha = FMath::Clamp(Speed / FMath::Max(100.0f, FarCruiseSpeed), 0.0f, 1.0f);
 				if (!bSuppressHoverForDive)
 				{
+					const float SpeedAlpha = FMath::Clamp(Speed / FMath::Max(100.0f, FarCruiseSpeed), 0.0f, 1.0f);
 					const float TargetPitch = FMath::Lerp(HoverPitchMin, HoverPitchMax, SpeedAlpha);
 					const float TargetVol = FMath::Lerp(HoverVolumeMin, HoverVolumeMax, SpeedAlpha);
 					const float TargetLPF = FMath::Lerp(HoverLowPassMinHz, HoverLowPassMaxHz, SpeedAlpha);
-					AudioSub->SetManagedLoopPitchAndVolume(Owner, DroneAudioConstants::HoverLoopKey, TargetPitch, TargetVol, 0.08f);
-					AudioSub->SetManagedLoopLowPassFilter(Owner, DroneAudioConstants::HoverLoopKey, TargetLPF);
+					EventBus->BroadcastManagedLoop(Owner, true, EGASFeedbackEvent::DroneHoverLoop, DroneAudioConstants::HoverLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.15f, 0.85f);
+					EventBus->BroadcastManagedLoopModulation(Owner, DroneAudioConstants::HoverLoopKey, HoverSpeedParamName, SpeedAlpha, TargetPitch, TargetVol, TargetLPF);
 				}
 
 				const double Now = World->GetTimeSeconds();
-				const float CurYawDeg = Owner->GetActorRotation().Yaw;
-				const float YawRateDeg = FMath::Abs(FMath::FindDeltaAngleDegrees(PrevAudioYawDeg, CurYawDeg)) / 0.10f;
-				const float VelDelta = (CMC->Velocity - PrevAudioVelocity).Size();
-				const float VerticalDelta = FMath::Abs(CMC->Velocity.Z - PrevAudioVelocity.Z);
-				PrevAudioYawDeg = CurYawDeg;
+				PrevAudioYawDeg = Owner->GetActorRotation().Yaw;
 				PrevAudioVelocity = CMC->Velocity;
-
-				if (!bSuppressHoverForDive && (YawRateDeg >= ServoYawRateThresholdDeg || VelDelta >= ServoAccelJerkThreshold || VerticalDelta >= ServoVerticalDeltaThreshold))
-				{
-					TriggerServoPulseSFX(World, Origin);
-				}
 
 				if (const APawn* PlayerPawn = UGameplayStatics::GetPlayerPawn(World, 0))
 				{
@@ -868,7 +1081,7 @@ void UDroneFlightComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 						&& (Now - LastFlybyWorldTime) >= static_cast<double>(FlybyCooldownSec))
 					{
 						LastFlybyWorldTime = Now;
-						AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneFlyby, Origin, Owner, 1.05f, FMath::FRandRange(0.95f, 1.08f));
+						EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::DroneFlyby, Origin, Owner, 1.05f, FMath::FRandRange(0.95f, 1.08f));
 					}
 
 					if (bTriggerThreatDuckOnCloseApproach
@@ -876,7 +1089,7 @@ void UDroneFlightComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 						&& (Now - LastThreatDuckWorldTime) >= 1.0)
 					{
 						LastThreatDuckWorldTime = Now;
-						AudioSub->TriggerThreatPriorityDuck(0.75f, 0.36f, 0.54f);
+						EventBus->BroadcastThreatPriorityDuck(0.75f, 0.36f, 0.54f);
 					}
 				}
 			}
@@ -970,7 +1183,27 @@ FVector UDroneFlightComponent::ComputeContextSteerDirection(
 	}
 
 	const FVector SafeResult = Result.GetSafeNormal();
-	return SafeResult.IsNearlyZero() ? DesiredDir : SafeResult;
+	if (!SafeResult.IsNearlyZero())
+	{
+		return SafeResult;
+	}
+
+	// 关键修复：正前方全被封死时绝不返回 DesiredDir 顶墙！挑 Danger 最小（同分优先 Interest 高/向上净空）的逃逸方向
+	int32 BestIdx = 0;
+	float BestDanger = FLT_MAX;
+	float BestInterest = -FLT_MAX;
+	for (int32 i = 0; i < 14; ++i)
+	{
+		const bool bBetter = (Danger[i] < BestDanger - 0.05f)
+			|| (FMath::IsNearlyEqual(Danger[i], BestDanger, 0.05f) && Interest[i] > BestInterest);
+		if (bBetter)
+		{
+			BestDanger = Danger[i];
+			BestInterest = Interest[i];
+			BestIdx = i;
+		}
+	}
+	return Dirs[BestIdx];
 }
 
 void UDroneFlightComponent::ApplyAltitudeClamp(
@@ -1004,11 +1237,23 @@ void UDroneFlightComponent::ApplyAltitudeClamp(
 		return;
 	}
 
+	// 关键修复：动态探顶，避免在 < MinHoverHeightAboveFloor 的低矮门洞/通道里把无人机强压死在天花板！
+	float EffectiveMinH = MinHoverHeightAboveFloor;
+	FHitResult CeilHit;
+	if (World->LineTraceSingleByChannel(CeilHit, Origin, Origin + FVector(0.0f, 0.0f, MinHoverHeightAboveFloor), ECC_WorldStatic, Params))
+	{
+		const float TotalClearance = FloorHit.Distance + CeilHit.Distance;
+		if (TotalClearance < MinHoverHeightAboveFloor * 1.45f)
+		{
+			EffectiveMinH = FMath::Clamp(TotalClearance * 0.45f, 65.0f, MinHoverHeightAboveFloor);
+		}
+	}
+
 	const float Height = FloorHit.Distance;
 	const float EffectiveMaxH = FMath::Min(MaxHoverHeightAboveFloor, FMath::Max(DesiredHeightAboveFloor + 260.0f, 680.0f));
-	if (Height < MinHoverHeightAboveFloor)
+	if (Height < EffectiveMinH)
 	{
-		const float Urgency = FMath::Clamp((MinHoverHeightAboveFloor - Height) / 150.0f, 0.25f, 1.0f);
+		const float Urgency = FMath::Clamp((EffectiveMinH - Height) / 150.0f, 0.25f, 1.0f);
 		InOutDesiredVelocity.Z = FMath::Max(InOutDesiredVelocity.Z, MaxSpeedForClamp * 0.72f * Urgency);
 	}
 	else if (Height > EffectiveMaxH)

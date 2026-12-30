@@ -14,7 +14,8 @@
 #include "Engine/CollisionProfile.h"
 #include "Engine/World.h"
 #include "FPSAnimFunctionLibrary.h"
-#include "GASAudioSubsystem.h"
+#include "CombatEventBusSubsystem.h"
+#include "GASCoreAssetSettings.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "NavAreas/NavArea.h"
@@ -102,7 +103,10 @@ void ADoomSmartNavLink::BeginPlay()
 
 	if (bTryReuseVaultOnLowObstacles && !VaultAbilityClass)
 	{
-		VaultAbilityClass = LoadClass<UGameplayAbility>(nullptr, TEXT("/Game/bps/gameplayEffect-Ability/Movements/Vaulting/GA_vault.GA_vault_C"));
+		if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+		{
+			VaultAbilityClass = CoreAssets->DefaultVaultAbilityClass.LoadSynchronous();
+		}
 	}
 
 	if (!OnSmartLinkReached.IsAlreadyBound(this, &ADoomSmartNavLink::HandleSmartLinkReached))
@@ -207,7 +211,10 @@ void ADoomSmartNavLink::SpawnTraversalFeedback(ACharacter* BotChar, bool bIsLand
 	UNiagaraSystem* DustVFX = TraversalDustVFX.Get();
 	if (!DustVFX)
 	{
-		DustVFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/NiagaraExamples/FX_Footstep/NS_Footstep_Gravel.NS_Footstep_Gravel"));
+		if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+		{
+			DustVFX = CoreAssets->DefaultNavLinkDustVFX.LoadSynchronous();
+		}
 	}
 	if (DustVFX)
 	{
@@ -224,15 +231,11 @@ void ADoomSmartNavLink::SpawnTraversalFeedback(ACharacter* BotChar, bool bIsLand
 		);
 	}
 
-	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 	{
 		if (!bIsLanding)
 		{
-			AudioSub->PlaySurfaceFeedback(EGASFeedbackEvent::Footstep, Surface, EffectLoc, EffectNormal, BotChar, 1.25f, 0.82f);
-			if (!BotChar->FindComponentByClass<USpiderSwarmMovementComponent>())
-			{
-				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::Dash, EffectLoc, BotChar, 0.35f, 0.92f);
-			}
+			EventBus->BroadcastSurfaceFeedback(EGASFeedbackEvent::Footstep, Surface, EffectLoc, EffectNormal, BotChar, 1.25f, 0.82f);
 		}
 		else
 		{
@@ -243,7 +246,7 @@ void ADoomSmartNavLink::SpawnTraversalFeedback(ACharacter* BotChar, bool bIsLand
 			}
 			if (!bRecentlyPlayedLand)
 			{
-				AudioSub->PlaySurfaceFeedback(EGASFeedbackEvent::Land, Surface, EffectLoc, EffectNormal, BotChar, 0.95f, 0.95f);
+				EventBus->BroadcastSurfaceFeedback(EGASFeedbackEvent::Land, Surface, EffectLoc, EffectNormal, BotChar, 0.95f, 0.95f);
 			}
 		}
 	}
@@ -275,7 +278,11 @@ void ADoomSmartNavLink::HandleSmartLinkReached(AActor* MovingActor, const FVecto
 		if ((AttackingTag.IsValid() && ASC->HasMatchingGameplayTag(AttackingTag))
 			|| (StaggeredTag.IsValid() && ASC->HasMatchingGameplayTag(StaggeredTag)))
 		{
-			ResumePathFollowing(MovingActor);
+			// 禁止 ResumePathFollowing 导致攻击/硬直中的 Bot 直线顶崖壁！
+			if (AAIController* AIC = Cast<AAIController>(BotChar->GetController()))
+			{
+				AIC->StopMovement();
+			}
 			return;
 		}
 	}
@@ -376,7 +383,7 @@ void ADoomSmartNavLink::StartBallisticTraversal(ACharacter* BotChar, const FVect
 
 	FVector LaunchVel = FVector::ZeroVector;
 	float FlightTime = 0.0f;
-	UFPSAnimFunctionLibrary::CFLF_LaunchCharacterArcToLocation(
+	const bool bWithinLimit = UFPSAnimFunctionLibrary::CFLF_LaunchCharacterArcToLocation(
 		BotChar,
 		DestCenter,
 		MinArcClearanceCm,
@@ -387,13 +394,17 @@ void ADoomSmartNavLink::StartBallisticTraversal(ACharacter* BotChar, const FVect
 		FlightTime
 	);
 
-	if (LaunchVel.IsNearlyZero())
+	if (!bWithinLimit || LaunchVel.IsNearlyZero())
 	{
 		if (DoomChar)
 		{
 			DoomChar->RestoreBallisticMovementParams();
 		}
-		ResumePathFollowing(BotChar);
+		TriggerOccupancyCooldown();
+		if (AAIController* AIC = Cast<AAIController>(BotChar->GetController()))
+		{
+			AIC->StopMovement();
+		}
 		return;
 	}
 
@@ -426,18 +437,38 @@ void ADoomSmartNavLink::StartBallisticTraversal(ACharacter* BotChar, const FVect
 
 void ADoomSmartNavLink::TickVaultMonitor(TWeakObjectPtr<ACharacter> WeakBot)
 {
-	ACharacter* BotChar = WeakBot.Get();
 	UWorld* World = GetWorld();
-	if (!BotChar || !IsValid(BotChar) || !World)
+	ACharacter* BotChar = WeakBot.Get();
+	if (!World)
 	{
-		if (World && WeakBot.IsValid())
+		ActiveTraversals.Remove(WeakBot);
+		return;
+	}
+	if (!BotChar || !IsValid(BotChar))
+	{
+		// 关键修复：绝不能再用 WeakBot.IsValid() 门控 ClearTimer，否则销毁后定时器永久泄漏！
+		if (FActiveBotTraversal* DeadState = ActiveTraversals.Find(WeakBot))
 		{
-			if (FActiveBotTraversal* State = ActiveTraversals.Find(WeakBot))
-			{
-				World->GetTimerManager().ClearTimer(State->PollTimerHandle);
-			}
+			World->GetTimerManager().ClearTimer(DeadState->PollTimerHandle);
 		}
 		ActiveTraversals.Remove(WeakBot);
+		return;
+	}
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotChar); DoomChar && DoomChar->bIsDead)
+	{
+		if (FActiveBotTraversal* DeadState = ActiveTraversals.Find(BotChar))
+		{
+			World->GetTimerManager().ClearTimer(DeadState->PollTimerHandle);
+		}
+		ActiveTraversals.Remove(BotChar);
+		if (UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotChar))
+		{
+			const FGameplayTag TraversingTag = SmartNavLinkInternal::GetTraversingLinkTag();
+			if (TraversingTag.IsValid())
+			{
+				ASC->RemoveLooseGameplayTag(TraversingTag);
+			}
+		}
 		return;
 	}
 
@@ -484,18 +515,37 @@ void ADoomSmartNavLink::TickVaultMonitor(TWeakObjectPtr<ACharacter> WeakBot)
 
 void ADoomSmartNavLink::TickBallisticMonitor(TWeakObjectPtr<ACharacter> WeakBot)
 {
-	ACharacter* BotChar = WeakBot.Get();
 	UWorld* World = GetWorld();
-	if (!BotChar || !IsValid(BotChar) || !World)
+	ACharacter* BotChar = WeakBot.Get();
+	if (!World)
 	{
-		if (World)
+		ActiveTraversals.Remove(WeakBot);
+		return;
+	}
+	if (!BotChar || !IsValid(BotChar))
+	{
+		if (FActiveBotTraversal* DeadState = ActiveTraversals.Find(WeakBot))
 		{
-			if (FActiveBotTraversal* State = ActiveTraversals.Find(WeakBot))
-			{
-				World->GetTimerManager().ClearTimer(State->PollTimerHandle);
-			}
+			World->GetTimerManager().ClearTimer(DeadState->PollTimerHandle);
 		}
 		ActiveTraversals.Remove(WeakBot);
+		return;
+	}
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotChar); DoomChar && DoomChar->bIsDead)
+	{
+		if (FActiveBotTraversal* DeadState = ActiveTraversals.Find(BotChar))
+		{
+			World->GetTimerManager().ClearTimer(DeadState->PollTimerHandle);
+		}
+		ActiveTraversals.Remove(BotChar);
+		if (UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotChar))
+		{
+			const FGameplayTag TraversingTag = SmartNavLinkInternal::GetTraversingLinkTag();
+			if (TraversingTag.IsValid())
+			{
+				ASC->RemoveLooseGameplayTag(TraversingTag);
+			}
+		}
 		return;
 	}
 

@@ -9,7 +9,8 @@
 #include "EnemyAnimBase.h"
 #include "Engine/World.h"
 #include "FPSAnimFunctionLibrary.h"
-#include "GASAudioSubsystem.h"
+#include "CombatEventBusSubsystem.h"
+#include "GASCoreAssetSettings.h"
 #include "GameFramework/Character.h"
 #include "NiagaraSystem.h"
 #include "TimerManager.h"
@@ -112,7 +113,8 @@ void UGA_Bot_EliteCloseBuckshot::ActivateAbility(
 	if (UEnemyRigDriverComponent* Rig = Avatar->FindComponentByClass<UEnemyRigDriverComponent>())
 	{
 		const FGameplayTag BuckshotTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.EliteCloseBuckshot"), false);
-		Rig->PlayDriverActionOrSequence(BuckshotTag, 1.0f, FName("UpperBody"));
+		float DummyLen = 0.0f;
+		ActiveAbilityMontage = Rig->PlayDriverActionOrSequenceTracked(BuckshotTag, 1.0f, FName("UpperBody"), DummyLen);
 	}
 
 	World->GetTimerManager().SetTimer(
@@ -234,16 +236,16 @@ void UGA_Bot_EliteCloseBuckshot::OnWindupFinished()
 		}
 	}
 
-	static TWeakObjectPtr<UNiagaraSystem> CachedMuzzleVFX;
-	if (!CachedMuzzleVFX.IsValid())
+	UNiagaraSystem* MuzzleVFX = nullptr;
+	if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
 	{
-		CachedMuzzleVFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_DragonBreath_MuzzleFlash.NS_DragonBreath_MuzzleFlash"));
+		MuzzleVFX = CoreAssets->DefaultMuzzleFlashVFX.LoadSynchronous();
 	}
 	UFPSAnimFunctionLibrary::CFLF_SpawnMuzzleFlashAndLight(
 		this,
 		Avatar,
 		FName("Socket_Muzzle"),
-		CachedMuzzleVFX.Get(),
+		MuzzleVFX,
 		FLinearColor(1.0f, 0.52f, 0.16f, 1.0f),
 		4600.0f,
 		340.0f,
@@ -251,9 +253,9 @@ void UGA_Bot_EliteCloseBuckshot::OnWindupFinished()
 		0.65f
 	);
 
-	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 	{
-		AudioSub->PlayGameplaySFX(EGASFeedbackEvent::WeaponFire_Shotgun, MuzzleLoc, Avatar, 0.92f, FMath::FRandRange(0.86f, 0.96f));
+		EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::WeaponFire_Shotgun, MuzzleLoc, Avatar, 0.92f, FMath::FRandRange(0.86f, 0.96f));
 	}
 
 	World->GetTimerManager().SetTimer(
@@ -287,6 +289,11 @@ void UGA_Bot_EliteCloseBuckshot::EndAbility(
 			World->GetTimerManager().ClearTimer(WindupTimerHandle);
 			World->GetTimerManager().ClearTimer(RecoveryTimerHandle);
 		}
+		if (UEnemyRigDriverComponent* Rig = Avatar->FindComponentByClass<UEnemyRigDriverComponent>())
+		{
+			Rig->StopDriverMontageIfPlaying(ActiveAbilityMontage.Get(), 0.15f);
+		}
 	}
+	ActiveAbilityMontage.Reset();
 	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
 }

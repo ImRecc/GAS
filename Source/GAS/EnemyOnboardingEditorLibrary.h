@@ -87,4 +87,8 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "GAS|Onboarding|Editor")
 	static bool BindPhysicalMaterialToPhysicsAsset(UPhysicsAsset* PhysAsset, UPhysicalMaterial* PhysMat);
+
+	/** Phase 1 一键批处理：升级 ABPT_Enemy_Unified（Inertialization）、提速 BlendSpace 插值、配置 Wraith AutoFire 回退、生成 ToiletBot 统一动画体系并保存 */
+	UFUNCTION(BlueprintCallable, Category = "GAS|Onboarding|Editor")
+	static bool ApplyPhase1AnimAndToiletBotUpgrade();
 };

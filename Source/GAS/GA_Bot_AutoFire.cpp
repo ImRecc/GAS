@@ -5,11 +5,12 @@
 #include "AIController.h"
 #include "AbilitySystemBlueprintLibrary.h"
 #include "AbilitySystemComponent.h"
+#include "CombatEventBusSubsystem.h"
 #include "DoomBaseCharacter.h"
 #include "EnemyAnimBase.h"
 #include "Engine/World.h"
 #include "FPSAnimFunctionLibrary.h"
-#include "GASAudioSubsystem.h"
+#include "GASCoreAssetSettings.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/ProjectileMovementComponent.h"
@@ -102,7 +103,7 @@ void UGA_Bot_AutoFire::ActivateAbility(
 			AIC->SetFocus(Target);
 			if (bEnableStrafeDuringFire)
 			{
-				UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(AIC, Target, 240.0f, 0.4f);
+				UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(AIC, Target, 240.0f, 0.4f, true);
 			}
 		}
 	}
@@ -111,9 +112,23 @@ void UGA_Bot_AutoFire::ActivateAbility(
 	{
 		if (UCharacterMovementComponent* CMC = Char->GetCharacterMovement())
 		{
-			OriginalMaxWalkSpeed = CMC->MaxWalkSpeed;
-			bSavedWalkSpeed = true;
-			CMC->MaxWalkSpeed = FMath::Max(120.0f, OriginalMaxWalkSpeed * StrafeSpeedScale);
+			bool bIsDeployed = false;
+			if (const UAbilitySystemComponent* ASC = GetAbilitySystemComponentFromActorInfo())
+			{
+				static const FGameplayTag DeployedTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Stance.Deployed"), false);
+				bIsDeployed = DeployedTag.IsValid() && ASC->HasMatchingGameplayTag(DeployedTag);
+			}
+			// 绝不把 Deployed 的 0 速缓存成基准移速，防止撤架后被 AutoFire 结束回写永久定身！
+			if (!bIsDeployed && CMC->MaxWalkSpeed >= 50.0f)
+			{
+				OriginalMaxWalkSpeed = CMC->MaxWalkSpeed;
+				bSavedWalkSpeed = true;
+				CMC->MaxWalkSpeed = FMath::Max(120.0f, OriginalMaxWalkSpeed * StrafeSpeedScale);
+			}
+			else
+			{
+				bSavedWalkSpeed = false;
+			}
 		}
 	}
 
@@ -122,13 +137,17 @@ void UGA_Bot_AutoFire::ActivateAbility(
 		const FGameplayTag AutoTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.AutoFire"), false);
 		const FGameplayTag BurstTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.EliteBurstPlasma"), false);
 		const FGameplayTag ShootTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.shoot"), false);
-		if (Rig->PlayDriverActionOrSequence(AutoTag, 1.0f, FName("UpperBody")) <= 0.01f)
+		float PlayLen = 0.0f;
+		UAnimMontage* Played = Rig->PlayDriverActionOrSequenceTracked(AutoTag, 1.0f, FName("UpperBody"), PlayLen);
+		if (!Played || PlayLen <= 0.01f)
 		{
-			if (Rig->PlayDriverActionOrSequence(BurstTag, 1.0f, FName("UpperBody")) <= 0.01f)
-			{
-				Rig->PlayDriverActionOrSequence(ShootTag, 1.0f, FName("UpperBody"));
-			}
+			Played = Rig->PlayDriverActionOrSequenceTracked(BurstTag, 1.0f, FName("UpperBody"), PlayLen);
 		}
+		if (!Played || PlayLen <= 0.01f)
+		{
+			Played = Rig->PlayDriverActionOrSequenceTracked(ShootTag, 1.0f, FName("UpperBody"), PlayLen);
+		}
+		ActiveAbilityMontage = Played;
 	}
 
 	World->GetTimerManager().SetTimer(
@@ -210,7 +229,10 @@ void UGA_Bot_AutoFire::TickAutoFireShot()
 	UClass* SpawnClass = ProjectileClass.Get();
 	if (!SpawnClass)
 	{
-		SpawnClass = LoadClass<AActor>(nullptr, TEXT("/Game/bps/gameplayEffect-Ability/equipmentSys/props/projectile/BPA_projectile_GruntPlasma.BPA_projectile_GruntPlasma_C"));
+		if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+		{
+			SpawnClass = CoreAssets->DefaultEnemyPlasmaProjectileClass.LoadSynchronous();
+		}
 	}
 	if (!SpawnClass)
 	{
@@ -255,16 +277,16 @@ void UGA_Bot_AutoFire::TickAutoFireShot()
 		}
 	}
 
-	static TWeakObjectPtr<UNiagaraSystem> CachedMuzzleVFX;
-	if (!CachedMuzzleVFX.IsValid())
+	UNiagaraSystem* MuzzleVFX = nullptr;
+	if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
 	{
-		CachedMuzzleVFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_DragonBreath_MuzzleFlash.NS_DragonBreath_MuzzleFlash"));
+		MuzzleVFX = CoreAssets->DefaultMuzzleFlashVFX.LoadSynchronous();
 	}
 	UFPSAnimFunctionLibrary::CFLF_SpawnMuzzleFlashAndLight(
 		this,
 		Avatar,
 		FName("Socket_Muzzle"),
-		CachedMuzzleVFX.Get(),
+		MuzzleVFX,
 		FLinearColor(1.0f, 0.65f, 0.22f, 1.0f),
 		3200.0f,
 		260.0f,
@@ -272,9 +294,9 @@ void UGA_Bot_AutoFire::TickAutoFireShot()
 		0.38f
 	);
 
-	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 	{
-		AudioSub->PlayGameplaySFX(EGASFeedbackEvent::BotAutoFire, MuzzleLoc, Avatar, 0.88f, FMath::FRandRange(0.94f, 1.08f));
+		EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::BotAutoFire, MuzzleLoc, Avatar, 0.88f, FMath::FRandRange(0.94f, 1.08f));
 	}
 
 	++ShotsFired;
@@ -284,13 +306,17 @@ void UGA_Bot_AutoFire::TickAutoFireShot()
 		if (UEnemyRigDriverComponent* Rig = Avatar->FindComponentByClass<UEnemyRigDriverComponent>())
 		{
 			const FGameplayTag BurstTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.EliteBurstPlasma"), false);
-			Rig->PlayDriverActionOrSequence(BurstTag, 1.15f, FName("UpperBody"));
+			float RefreshLen = 0.0f;
+			if (UAnimMontage* Refreshed = Rig->PlayDriverActionOrSequenceTracked(BurstTag, 1.15f, FName("UpperBody"), RefreshLen))
+			{
+				ActiveAbilityMontage = Refreshed;
+			}
 		}
 		if (APawn* Pawn = Cast<APawn>(Avatar))
 		{
 			if (AAIController* AIC = Cast<AAIController>(Pawn->GetController()))
 			{
-				UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(AIC, Target, 240.0f, 0.4f);
+				UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(AIC, Target, 240.0f, 0.4f, true);
 			}
 		}
 	}
@@ -309,6 +335,11 @@ void UGA_Bot_AutoFire::OnBurstFinished()
 	{
 		World->GetTimerManager().ClearTimer(FireLoopTimerHandle);
 	}
+	if (UEnemyRigDriverComponent* Rig = Avatar ? Avatar->FindComponentByClass<UEnemyRigDriverComponent>() : nullptr)
+	{
+		Rig->StopDriverMontageIfPlaying(ActiveAbilityMontage.Get(), 0.15f);
+	}
+	ActiveAbilityMontage.Reset();
 	RestoreWalkSpeed(Avatar);
 
 	if (World)
@@ -345,7 +376,31 @@ void UGA_Bot_AutoFire::RestoreWalkSpeed(AActor* Avatar)
 	{
 		if (UCharacterMovementComponent* CMC = Char->GetCharacterMovement())
 		{
-			CMC->MaxWalkSpeed = OriginalMaxWalkSpeed;
+			bool bIsDeployed = false;
+			if (const UAbilitySystemComponent* ASC = GetAbilitySystemComponentFromActorInfo())
+			{
+				static const FGameplayTag DeployedTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Stance.Deployed"), false);
+				bIsDeployed = DeployedTag.IsValid() && ASC->HasMatchingGameplayTag(DeployedTag);
+			}
+			if (bIsDeployed)
+			{
+				CMC->MaxWalkSpeed = 0.0f;
+			}
+			else
+			{
+				float SafeRestore = OriginalMaxWalkSpeed;
+				if (SafeRestore < 50.0f)
+				{
+					if (const ACharacter* CDOChar = Cast<ACharacter>(Char->GetClass()->GetDefaultObject()))
+					{
+						if (const UCharacterMovementComponent* CDOCMC = CDOChar->GetCharacterMovement())
+						{
+							SafeRestore = CDOCMC->MaxWalkSpeed;
+						}
+					}
+				}
+				CMC->MaxWalkSpeed = FMath::Max(150.0f, SafeRestore);
+			}
 		}
 	}
 	bSavedWalkSpeed = false;
@@ -366,8 +421,13 @@ void UGA_Bot_AutoFire::EndAbility(
 			World->GetTimerManager().ClearTimer(FireLoopTimerHandle);
 			World->GetTimerManager().ClearTimer(RecoveryTimerHandle);
 		}
+		if (UEnemyRigDriverComponent* Rig = Avatar->FindComponentByClass<UEnemyRigDriverComponent>())
+		{
+			Rig->StopDriverMontageIfPlaying(ActiveAbilityMontage.Get(), 0.15f);
+		}
 		RestoreWalkSpeed(Avatar);
 	}
+	ActiveAbilityMontage.Reset();
 
 	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
 }

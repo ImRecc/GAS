@@ -6,6 +6,8 @@
 #include "Abilities/GameplayAbility.h"
 #include "GA_Bot_ToggleDeployStance.generated.h"
 
+class UAnimMontage;
+
 /**
  * GRIM.exe 双态炮台切换技能 (UGA_Bot_ToggleDeployStance)
  * 在 State.Enemy.Stance.Mobile 与 State.Enemy.Stance.Deployed 之间切换：
@@ -51,7 +53,11 @@ protected:
 
 private:
 	void OnTransitionFinished();
-	void PlayStanceTransitionAnim(AActor* Avatar, bool bEnteringDeployed);
+	UAnimMontage* PlayStanceTransitionAnim(AActor* Avatar, bool bEnteringDeployed);
 
+	UPROPERTY(Transient)
+	TWeakObjectPtr<UAnimMontage> ActiveTransitionMontage;
+
+	bool bPendingUndeployUnlock = false;
 	FTimerHandle TransitionTimerHandle;
 };

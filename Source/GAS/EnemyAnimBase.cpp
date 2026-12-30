@@ -8,6 +8,7 @@
 #include "Animation/AimOffsetBlendSpace.h"
 #include "Animation/AnimMontage.h"
 #include "Animation/AnimSequence.h"
+#include "CombatEventBusSubsystem.h"
 #include "CombatJuiceSubsystem.h"
 #include "Components/MaterialBillboardComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -18,7 +19,7 @@
 #include "Engine/CollisionProfile.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
-#include "GASAudioSubsystem.h"
+#include "GASCoreAssetSettings.h"
 #include "TimerManager.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -27,7 +28,6 @@
 
 namespace EnemyAnimConstants
 {
-	const TCHAR* DefaultDeathDissolveMaterialPath = TEXT("/Game/Core/Materials/M_GAS_CyberDissolve_Masked.M_GAS_CyberDissolve_Masked");
 	constexpr ECollisionChannel WeakspotTraceChannel = ECC_GameTraceChannel2; // Config/DefaultEngine.ini: EnemyWeakspot
 }
 
@@ -119,14 +119,16 @@ void UEnemyMasterAnimInstance::NativeInitializeAnimation()
 	PullProfileAssets(false);
 }
 
-void UEnemyMasterAnimInstance::PullProfileAssets(bool bCombatStance, bool bDeployedStance)
+void UEnemyMasterAnimInstance::PullProfileAssets(bool bCombatStance, bool bDeployedStance, bool bAttacking)
 {
 	if (!AnimProfile)
 	{
 		return;
 	}
 
-	ActiveLocomotionBS = AnimProfile->LocomotionBS;
+	ActiveLocomotionBS = (bAttacking && AnimProfile->AttackingLocomotionBS)
+		? AnimProfile->AttackingLocomotionBS
+		: AnimProfile->LocomotionBS;
 	if (bDeployedStance && AnimProfile->DeployedIdleAnim)
 	{
 		ActiveIdleAnim = AnimProfile->DeployedIdleAnim;
@@ -223,7 +225,7 @@ void UEnemyMasterAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
 		CachedReferenceWalkSpeed = FMath::Max(50.0f, AnimProfile->ReferenceWalkSpeed);
 		CachedLocomotionPlayRateScale = FMath::Max(0.1f, AnimProfile->LocomotionPlayRateScale);
 		CachedAimOffsetBlendSpeed = FMath::Max(1.0f, AnimProfile->AimOffsetBlendSpeed);
-		PullProfileAssets(bCachedCombatStance, bCachedDeployedStance);
+		PullProfileAssets(bCachedCombatStance, bCachedDeployedStance, bCachedAttacking);
 		bCachedAllowAimOffset = AnimProfile->bEnableAimOffset && (ActiveAimOffsetBS != nullptr);
 	}
 	else
@@ -258,6 +260,7 @@ void UEnemyMasterAnimInstance::NativeThreadSafeUpdateAnimation(float DeltaSecond
 	{
 		const FVector LocalVel = CachedActorRotation.UnrotateVector(Velocity);
 		DirectionAngleDeg = FMath::RadiansToDegrees(FMath::Atan2(LocalVel.Y, LocalVel.X));
+		LastMoveDirectionDeg = DirectionAngleDeg;
 		bIsMovingBackward = FMath::Abs(DirectionAngleDeg) > 105.0f;
 		if (bShouldMove)
 		{
@@ -267,7 +270,8 @@ void UEnemyMasterAnimInstance::NativeThreadSafeUpdateAnimation(float DeltaSecond
 	}
 	else
 	{
-		DirectionAngleDeg = 0.0f;
+		// 停步保留上一帧移动方向，消除横移起步/停步时 BS 扫过 0° 错方向
+		DirectionAngleDeg = LastMoveDirectionDeg;
 		bIsMovingBackward = false;
 		LocomotionPlayRate = 1.0f;
 	}
@@ -367,7 +371,7 @@ void UEnemyRigDriverComponent::SetupDriverMeshIfNeeded()
 	USkeletalMesh* MannyMesh = AnimProfile->DriverMannyMesh.LoadSynchronous();
 	if (!MannyMesh)
 	{
-		MannyMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/MPMECH/UE5MANNEQUIN/Meshes/SKM_Manny.SKM_Manny"));
+		MannyMesh = UGASCoreAssetSettings::Get()->DefaultDriverMannyMesh.LoadSynchronous();
 	}
 	UClass* MasterAnimClass = AnimProfile->DriverMasterAnimClass.LoadSynchronous();
 	if (!MannyMesh)
@@ -533,7 +537,12 @@ float UEnemyRigDriverComponent::PlayDriverMontage(UAnimMontage* Montage, float P
 	{
 		if (UAnimInstance* AnimInst = Driver->GetAnimInstance())
 		{
-			return AnimInst->Montage_Play(Montage, PlayRate);
+			const float Len = AnimInst->Montage_Play(Montage, PlayRate);
+			if (Len > 0.0f)
+			{
+				LastPlayedActionMontage = Montage;
+			}
+			return Len;
 		}
 	}
 	return 0.0f;
@@ -544,36 +553,86 @@ float UEnemyRigDriverComponent::PlayDriverActionTag(FGameplayTag ActionTag, floa
 	return PlayDriverMontage(ResolveActionMontage(ActionTag), PlayRate);
 }
 
-float UEnemyRigDriverComponent::PlayDriverActionOrSequence(FGameplayTag ActionTag, float PlayRate, FName OverrideSlotName)
+UAnimMontage* UEnemyRigDriverComponent::PlayDriverActionOrSequenceTracked(FGameplayTag ActionTag, float PlayRate, FName OverrideSlotName, float& OutPlayLength)
 {
+	OutPlayLength = 0.0f;
 	if (!AnimProfile || !ActionTag.IsValid())
 	{
-		return 0.0f;
+		return nullptr;
 	}
 
-	if (UAnimMontage* Montage = ResolveActionMontage(ActionTag))
+	USkeletalMeshComponent* Driver = GetAnimationDriverMesh();
+	UAnimInstance* AnimInst = Driver ? Driver->GetAnimInstance() : nullptr;
+	if (!AnimInst)
 	{
-		return PlayDriverMontage(Montage, PlayRate);
+		return nullptr;
 	}
 
-	UAnimSequence* Seq = AnimProfile->GetActionSequenceFallback(ActionTag);
-	if (!Seq)
+	UAnimMontage* Montage = ResolveActionMontage(ActionTag);
+	bool bMontageMatchesSlot = true;
+	if (Montage && !OverrideSlotName.IsNone())
 	{
-		return 0.0f;
+		bMontageMatchesSlot = (Montage->SlotAnimTracks.Num() > 0 && Montage->SlotAnimTracks[0].SlotName == OverrideSlotName);
 	}
 
+	if (Montage && bMontageMatchesSlot)
+	{
+		const float Len = AnimInst->Montage_Play(Montage, PlayRate);
+		if (Len > 0.0f)
+		{
+			OutPlayLength = Len;
+			LastPlayedActionMontage = Montage;
+			return Montage;
+		}
+	}
+
+	UAnimSequenceBase* SeqToPlay = AnimProfile->GetActionSequenceFallback(ActionTag);
+	if (!SeqToPlay && Montage && Montage->SlotAnimTracks.Num() > 0 && Montage->SlotAnimTracks[0].AnimTrack.AnimSegments.Num() > 0)
+	{
+		SeqToPlay = Montage->SlotAnimTracks[0].AnimTrack.AnimSegments[0].GetAnimReference();
+	}
+	if (!SeqToPlay)
+	{
+		return nullptr;
+	}
+
+	const FName SlotToUse = !OverrideSlotName.IsNone() ? OverrideSlotName : AnimProfile->UpperBodySlotName;
+	if (UAnimMontage* DynMontage = AnimInst->PlaySlotAnimationAsDynamicMontage(SeqToPlay, SlotToUse, 0.10f, 0.15f, PlayRate, 1))
+	{
+		OutPlayLength = DynMontage->GetPlayLength() / FMath::Max(PlayRate, 0.1f);
+		LastPlayedActionMontage = DynMontage;
+		return DynMontage;
+	}
+	return nullptr;
+}
+
+float UEnemyRigDriverComponent::PlayDriverActionOrSequence(FGameplayTag ActionTag, float PlayRate, FName OverrideSlotName)
+{
+	float Len = 0.0f;
+	PlayDriverActionOrSequenceTracked(ActionTag, PlayRate, OverrideSlotName, Len);
+	return Len;
+}
+
+void UEnemyRigDriverComponent::StopDriverMontageIfPlaying(UAnimMontage* Montage, float BlendOutTime)
+{
+	if (!Montage)
+	{
+		return;
+	}
 	if (USkeletalMeshComponent* Driver = GetAnimationDriverMesh())
 	{
 		if (UAnimInstance* AnimInst = Driver->GetAnimInstance())
 		{
-			const FName SlotToUse = !OverrideSlotName.IsNone() ? OverrideSlotName : AnimProfile->UpperBodySlotName;
-			if (UAnimMontage* DynMontage = AnimInst->PlaySlotAnimationAsDynamicMontage(Seq, SlotToUse, 0.12f, 0.18f, PlayRate, 1))
+			if (AnimInst->Montage_IsPlaying(Montage))
 			{
-				return DynMontage->GetPlayLength() / FMath::Max(PlayRate, 0.1f);
+				AnimInst->Montage_Stop(FMath::Max(0.0f, BlendOutTime), Montage);
 			}
 		}
 	}
-	return 0.0f;
+	if (LastPlayedActionMontage.Get() == Montage)
+	{
+		LastPlayedActionMontage.Reset();
+	}
 }
 
 bool UEnemyRigDriverComponent::PlayDirectionalLightHitReact(AActor* InstigatorActor, float PlayRate)
@@ -691,7 +750,7 @@ bool UEnemyRigDriverComponent::PrepareUnifiedDeath(AActor* KillerActor, float& O
 	UMaterialInterface* DissolveMat = AnimProfile->DeathDissolveMaterial.LoadSynchronous();
 	if (!DissolveMat)
 	{
-		DissolveMat = LoadObject<UMaterialInterface>(nullptr, EnemyAnimConstants::DefaultDeathDissolveMaterialPath);
+		DissolveMat = UGASCoreAssetSettings::Get()->DefaultDeathDissolveMaterial.LoadSynchronous();
 	}
 
 	if (UWorld* World = Owner->GetWorld())
@@ -848,7 +907,7 @@ void UEnemyRigDriverComponent::EnsureSniperGlintComponent()
 		SniperGlintComp->SetRelativeLocation(FVector(40.0f, 0.0f, 65.0f));
 	}
 
-	if (UMaterialInterface* GlintMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Core/VFX/M_GAS_SniperGlint.M_GAS_SniperGlint")))
+	if (UMaterialInterface* GlintMat = UGASCoreAssetSettings::Get()->DefaultSniperGlintMaterial.LoadSynchronous())
 	{
 		SniperGlintComp->AddElement(GlintMat, nullptr, false, GlintInitialSizeCm, GlintInitialSizeCm, nullptr);
 	}
@@ -977,12 +1036,12 @@ void UEnemyRigDriverComponent::TriggerSniperGlintFlash(float FlashSizeCm, bool b
 
 	if (bPlayLockAudio)
 	{
-		if (UGASAudioSubsystem* AudioSub = Owner->GetWorld() ? Owner->GetWorld()->GetSubsystem<UGASAudioSubsystem>() : nullptr)
+		if (UCombatEventBusSubsystem* EventBus = Owner->GetWorld() ? Owner->GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
 		{
 			FTransform MuzzleTf;
 			GetStandardSocketTransform(FName("Socket_Muzzle"), MuzzleTf);
-			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::SniperLockWarning, MuzzleTf.GetLocation(), Owner, 1.05f, 1.0f);
-			AudioSub->TriggerThreatPriorityDuck(0.70f, 0.38f, 0.55f);
+			EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::SniperLockWarning, MuzzleTf.GetLocation(), Owner, 1.05f, 1.0f);
+			EventBus->BroadcastThreatPriorityDuck(0.70f, 0.38f, 0.55f);
 		}
 	}
 }

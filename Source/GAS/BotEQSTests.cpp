@@ -16,7 +16,16 @@
 #include "GameFramework/Pawn.h"
 
 #if WITH_EDITOR
+#include "Actor/AeonixBoundingVolume.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "Conditions/StateTreeCommonConditions.h"
+#include "Editor.h"
+#include "EngineUtils.h"
+#include "StateTree.h"
+#include "StateTreeCompilerLog.h"
+#include "StateTreeEditingSubsystem.h"
+#include "StateTreeEditorData.h"
+#include "StateTreeState.h"
 #include "UObject/Package.h"
 #endif
 
@@ -419,5 +428,394 @@ bool UBotEQSTestSetupLibrary::BuildStage4EQSAssets()
 	return bAllOk;
 #else
 	return false;
+#endif
+}
+
+// ============================================================================
+// Phase 3: UEnvQueryTest_CrossfireFlankAngle
+// ============================================================================
+
+UEnvQueryTest_CrossfireFlankAngle::UEnvQueryTest_CrossfireFlankAngle(const FObjectInitializer& ObjectInitializer)
+	: Super(ObjectInitializer)
+{
+	TargetContext = UBotEQSContext_Target::StaticClass();
+	Cost = EEnvTestCost::Low;
+	ValidItemType = UEnvQueryItemType_VectorBase::StaticClass();
+	SetWorkOnFloatValues(true);
+	TestPurpose = EEnvTestPurpose::Score;
+	ClampMinType = EEnvQueryTestClamping::SpecifiedValue;
+	ClampMaxType = EEnvQueryTestClamping::SpecifiedValue;
+	ScoreClampMin.DefaultValue = 0.0f;
+	ScoreClampMax.DefaultValue = 1.0f;
+}
+
+void UEnvQueryTest_CrossfireFlankAngle::RunTest(FEnvQueryInstance& QueryInstance) const
+{
+	UObject* QueryOwner = QueryInstance.Owner.Get();
+	if (!QueryOwner)
+	{
+		return;
+	}
+
+	UWorld* World = QueryOwner->GetWorld();
+	const UEnemyCombatDirector* Director = World ? World->GetSubsystem<UEnemyCombatDirector>() : nullptr;
+
+	const AActor* QueryBot = Cast<AActor>(QueryOwner);
+	if (const AAIController* AIC = Cast<AAIController>(QueryOwner))
+	{
+		if (APawn* ControlledPawn = AIC->GetPawn())
+		{
+			QueryBot = ControlledPawn;
+		}
+	}
+
+	TArray<AActor*> TargetActors;
+	if (!QueryInstance.PrepareContext(TargetContext, TargetActors) || TargetActors.Num() == 0 || !IsValid(TargetActors[0]))
+	{
+		return;
+	}
+
+	const AActor* TargetActor = TargetActors[0];
+	const FVector TargetLoc = TargetActor->GetActorLocation();
+	FVector RefAxis2D = TargetActor->GetActorForwardVector().GetSafeNormal2D();
+
+	EBotSquadRole Role = EBotSquadRole::Auto;
+	if (Director && QueryBot)
+	{
+		Role = Director->GetAssignedSquadRole(QueryBot);
+		if (const AActor* Anchor = Director->GetCurrentAnchorBot(); Anchor && Anchor != QueryBot)
+		{
+			const FVector ToAnchor = (Anchor->GetActorLocation() - TargetLoc).GetSafeNormal2D();
+			if (!ToAnchor.IsNearlyZero())
+			{
+				RefAxis2D = ToAnchor;
+			}
+		}
+	}
+	if (RefAxis2D.IsNearlyZero())
+	{
+		RefAxis2D = FVector::ForwardVector;
+	}
+
+	FloatValueMin.BindData(QueryOwner, QueryInstance.QueryID);
+	const float MinThresholdValue = FloatValueMin.GetValue();
+	FloatValueMax.BindData(QueryOwner, QueryInstance.QueryID);
+	const float MaxThresholdValue = FloatValueMax.GetValue();
+
+	for (FEnvQueryInstance::ItemIterator It(this, QueryInstance); It; ++It)
+	{
+		const FVector ItemLoc = GetItemLocation(QueryInstance, It.GetIndex());
+		const FVector ToItem2D = (ItemLoc - TargetLoc).GetSafeNormal2D();
+		if (ToItem2D.IsNearlyZero())
+		{
+			It.SetScore(TestPurpose, FilterType, 0.5f, MinThresholdValue, MaxThresholdValue);
+			continue;
+		}
+
+		const float AngleDeg = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(RefAxis2D, ToItem2D), -1.0f, 1.0f)));
+		float Score = 0.5f;
+		if (Role == EBotSquadRole::Flanker)
+		{
+			// 45°~135° 为最佳交叉火力侧翼区
+			if (AngleDeg >= 45.0f && AngleDeg <= 135.0f)
+			{
+				Score = 1.0f;
+			}
+			else
+			{
+				const float DistFromBand = AngleDeg < 45.0f ? (45.0f - AngleDeg) : (AngleDeg - 135.0f);
+				Score = FMath::Clamp(1.0f - (DistFromBand / 45.0f) * 0.8f, 0.2f, 1.0f);
+			}
+		}
+		else if (Role == EBotSquadRole::Anchor)
+		{
+			// 火力锚点偏向正面压制线 (0°~45°)
+			Score = (AngleDeg <= 45.0f)
+				? 1.0f
+				: FMath::Clamp(1.0f - ((AngleDeg - 45.0f) / 90.0f) * 0.65f, 0.35f, 1.0f);
+		}
+		It.SetScore(TestPurpose, FilterType, Score, MinThresholdValue, MaxThresholdValue);
+	}
+}
+
+FText UEnvQueryTest_CrossfireFlankAngle::GetDescriptionTitle() const
+{
+	return FText::FromString(TEXT("Bot Crossfire Flank Angle (45-135 deg)"));
+}
+
+FText UEnvQueryTest_CrossfireFlankAngle::GetDescriptionDetails() const
+{
+	return DescribeFloatTestParams();
+}
+
+bool UBotEQSTestSetupLibrary::BuildPhase3EQSAssets()
+{
+#if WITH_EDITOR
+	bool bOk = BuildStage4EQSAssets();
+	if (UEnvQuery* FlankQuery = LoadObject<UEnvQuery>(nullptr, TEXT("/Game/bps/botAI/EQS/EQS_Bot_Flank.EQS_Bot_Flank")))
+	{
+		FlankQuery->Modify();
+		for (UEnvQueryOption* Opt : FlankQuery->GetOptionsMutable())
+		{
+			if (!Opt)
+			{
+				continue;
+			}
+			bool bHasCrossfire = false;
+			for (const UEnvQueryTest* T : Opt->Tests)
+			{
+				if (T && T->IsA<UEnvQueryTest_CrossfireFlankAngle>())
+				{
+					bHasCrossfire = true;
+					break;
+				}
+			}
+			if (!bHasCrossfire)
+			{
+				UEnvQueryTest_CrossfireFlankAngle* CFTest = NewObject<UEnvQueryTest_CrossfireFlankAngle>(
+					Opt, UEnvQueryTest_CrossfireFlankAngle::StaticClass(), NAME_None, RF_Transactional);
+				CFTest->TestOrder = Opt->Tests.Num();
+				CFTest->TestPurpose = EEnvTestPurpose::Score;
+				CFTest->ScoringFactor.DefaultValue = 1.8f;
+				Opt->Tests.Add(CFTest);
+			}
+		}
+		FlankQuery->MarkPackageDirty();
+	}
+	else
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[Phase3EQS] Missing /Game/bps/botAI/EQS/EQS_Bot_Flank"));
+		bOk = false;
+	}
+	return bOk;
+#else
+	return false;
+#endif
+}
+
+bool UBotEQSTestSetupLibrary::UpgradePhase3StateTreeArena()
+{
+#if WITH_EDITOR
+	UStateTree* StateTree = LoadObject<UStateTree>(nullptr, TEXT("/Game/bps/botAI/ST_Enemy_Arena.ST_Enemy_Arena"));
+	if (!StateTree)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[Phase3ST] Failed to load ST_Enemy_Arena"));
+		return false;
+	}
+
+	UStateTreeEditorData* EditorData = Cast<UStateTreeEditorData>(StateTree->EditorData);
+	if (!EditorData || EditorData->Evaluators.Num() == 0 || EditorData->SubTrees.Num() == 0)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[Phase3ST] Invalid StateTreeEditorData / Evaluators / SubTrees"));
+		return false;
+	}
+
+	const FStateTreeEditorNode& EvalNode = EditorData->Evaluators[0];
+	UStateTreeState* RootState = EditorData->SubTrees[0];
+	if (!RootState)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[Phase3ST] Root state missing"));
+		return false;
+	}
+
+	// UE 5.8 Bug UE-384337 铁律：严禁在非叶父节点挂 Task！
+	if (RootState->Tasks.Num() > 0)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[Phase3ST] UE-384337 guard FAILED: Root state has %d Tasks!"), RootState->Tasks.Num());
+		return false;
+	}
+
+	auto HasBindingToProperty = [EditorData](const FGuid& TargetStructID, const FString& TargetPropName) -> bool
+	{
+		const FStateTreeEditorPropertyBindings* Bindings = EditorData->GetPropertyEditorBindings();
+		if (!Bindings)
+		{
+			return false;
+		}
+		FPropertyBindingPath TargetPath;
+		TargetPath.SetStructID(TargetStructID);
+		if (!TargetPath.FromString(TargetPropName))
+		{
+			return false;
+		}
+		return Bindings->HasBinding(TargetPath);
+	};
+
+	UStateTreeState* AttackState = nullptr;
+	UStateTreeState* PositioningState = nullptr;
+	for (UStateTreeState* Child : RootState->Children)
+	{
+		if (!Child)
+		{
+			continue;
+		}
+		if (Child->Name == FName("state:Attack"))
+		{
+			AttackState = Child;
+		}
+		else if (Child->Name == FName("state:Positioning"))
+		{
+			PositioningState = Child;
+		}
+	}
+
+	if (!AttackState || !PositioningState)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[Phase3ST] Missing state:Attack (%d) or state:Positioning (%d)"), AttackState != nullptr, PositioningState != nullptr);
+		return false;
+	}
+
+	EditorData->Modify();
+	AttackState->Modify();
+	PositioningState->Modify();
+
+	// 1. 给 state:Attack 幂等追加 EnterCondition: bCanAttemptAttack == true
+	bool bAttackGateBound = false;
+	for (const FStateTreeEditorNode& Cond : AttackState->EnterConditions)
+	{
+		if (HasBindingToProperty(Cond.ID, TEXT("bLeft")) && Cond.Instance.GetPtr<FStateTreeCompareBoolConditionInstanceData>()
+			&& Cond.Instance.GetPtr<FStateTreeCompareBoolConditionInstanceData>()->bRight)
+		{
+			if (const FStateTreeEditorPropertyBindings* Bindings = EditorData->GetPropertyEditorBindings())
+			{
+				FPropertyBindingPath CheckPath;
+				CheckPath.SetStructID(Cond.ID);
+				if (CheckPath.FromString(TEXT("bLeft")))
+				{
+					if (const FPropertyBindingPath* SrcPath = Bindings->GetBindingSource(CheckPath))
+					{
+						if (SrcPath->ToString().Contains(TEXT("bCanAttemptAttack")))
+						{
+							bAttackGateBound = true;
+							break;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if (!bAttackGateBound)
+	{
+		TStateTreeEditorNode<FStateTreeCompareBoolCondition>& CondNode = AttackState->AddEnterCondition<FStateTreeCompareBoolCondition>();
+		CondNode.ExpressionOperand = EStateTreeExpressionOperand::And;
+		if (FStateTreeCompareBoolConditionInstanceData* Inst = CondNode.Instance.GetMutablePtr<FStateTreeCompareBoolConditionInstanceData>())
+		{
+			Inst->bRight = true;
+		}
+		if (!EditorData->AddPropertyBinding(EvalNode, TEXT("bCanAttemptAttack"), CondNode, TEXT("bLeft")))
+		{
+			UE_LOG(LogTemp, Error, TEXT("[Phase3ST] Failed to bind Eval.bCanAttemptAttack -> state:Attack EnterCondition.bLeft (ensure STE_EnemyCombatContext has bool bCanAttemptAttack!)"));
+			return false;
+		}
+	}
+
+	// 2. 给 state:Positioning 的 OnTick -> state:Attack 过渡加门控 + 延迟收紧为 0.55s
+	bool bTransFound = false;
+	for (FStateTreeTransition& Trans : PositioningState->Transitions)
+	{
+		if (Trans.Trigger == EStateTreeTransitionTrigger::OnTick && Trans.State.Name == FName("state:Attack"))
+		{
+			bTransFound = true;
+			Trans.bDelayTransition = true;
+			Trans.DelayDuration = 0.55f;
+
+			bool bTransGateBound = false;
+			if (const FStateTreeEditorPropertyBindings* Bindings = EditorData->GetPropertyEditorBindings())
+			{
+				for (const FStateTreeEditorNode& Cond : Trans.Conditions)
+				{
+					FPropertyBindingPath CheckPath;
+					CheckPath.SetStructID(Cond.ID);
+					if (CheckPath.FromString(TEXT("bLeft")))
+					{
+						if (const FPropertyBindingPath* SrcPath = Bindings->GetBindingSource(CheckPath))
+						{
+							if (SrcPath->ToString().Contains(TEXT("bCanAttemptAttack")))
+							{
+								bTransGateBound = true;
+								break;
+							}
+						}
+					}
+				}
+			}
+
+			if (!bTransGateBound)
+			{
+				TStateTreeEditorNode<FStateTreeCompareBoolCondition>& CondNode = Trans.AddConditionWithOuter<FStateTreeCompareBoolCondition>(PositioningState);
+				CondNode.ExpressionOperand = EStateTreeExpressionOperand::And;
+				if (FStateTreeCompareBoolConditionInstanceData* Inst = CondNode.Instance.GetMutablePtr<FStateTreeCompareBoolConditionInstanceData>())
+				{
+					Inst->bRight = true;
+				}
+				if (!EditorData->AddPropertyBinding(EvalNode, TEXT("bCanAttemptAttack"), CondNode, TEXT("bLeft")))
+				{
+					UE_LOG(LogTemp, Error, TEXT("[Phase3ST] Failed to bind Eval.bCanAttemptAttack -> Positioning->Attack Condition.bLeft"));
+					return false;
+				}
+			}
+			break;
+		}
+	}
+
+	if (!bTransFound)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[Phase3ST] OnTick -> state:Attack transition not found on state:Positioning"));
+	}
+
+	UStateTreeEditingSubsystem::MarkAsModified(StateTree);
+	FStateTreeCompilerLog Log;
+	const bool bCompiled = UStateTreeEditingSubsystem::CompileStateTree(StateTree, Log);
+	UE_LOG(LogTemp, Display, TEXT("[Phase3ST] CompileStateTree -> %s"), bCompiled ? TEXT("SUCCESS") : TEXT("FAILED"));
+	if (!bCompiled)
+	{
+		Log.DumpToLog(LogTemp);
+	}
+	StateTree->MarkPackageDirty();
+	return bCompiled;
+#else
+	return false;
+#endif
+}
+
+int32 UBotEQSTestSetupLibrary::BakeAeonixVolumesInCurrentLevel()
+{
+#if WITH_EDITOR
+	if (!GEditor)
+	{
+		return 0;
+	}
+
+	UWorld* EditorWorld = GEditor->GetEditorWorldContext().World();
+	if (!EditorWorld)
+	{
+		return 0;
+	}
+
+	int32 BakedCount = 0;
+	for (TActorIterator<AAeonixBoundingVolume> It(EditorWorld); It; ++It)
+	{
+		AAeonixBoundingVolume* Vol = *It;
+		if (!IsValid(Vol))
+		{
+			continue;
+		}
+		Vol->Modify();
+		Vol->UpdateBounds();
+		const bool bOk = Vol->Generate();
+		Vol->MarkPackageDirty();
+		UE_LOG(LogTemp, Display, TEXT("[Phase4Aeonix] Baked %s -> %s (HasData=%d)"),
+			*Vol->GetName(),
+			bOk ? TEXT("OK") : TEXT("FAILED"),
+			Vol->HasData() ? 1 : 0);
+		if (bOk)
+		{
+			BakedCount++;
+		}
+	}
+	return BakedCount;
+#else
+	return 0;
 #endif
 }

@@ -2,18 +2,125 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "Subsystems/WorldSubsystem.h"
 #include "UObject/ObjectKey.h"
 #include "PlaytestTelemetryRecorder.generated.h"
 
 class UTextRenderComponent;
 
 /**
- * PIE / Standalone 阶段 2 白盒压测动线遥测记录器
- * 按 0.25s 定时器极轻量采集：
- *   1) 玩家轨迹点与水平速度 (PlayerPath)
- *   2) 高速撞墙/卡阻骤降事件 (StallEvents: Speed2D 从 >900 骤降至 <350)
- *   3) 存活敌方 Bot 连续卡死事件 (BotStuckEvents: 3s 位移 < 50cm)
- * EndPlay 时自动写入 Saved/PlaytestLogs/latest_run.json
+ * 全局游玩遥测子系统 (UPlaytestTelemetrySubsystem)
+ * 自动挂载到所有 GameWorld（无需关卡手动放置 Actor！），按真实壁钟时间采样：
+ *   1) 玩家轨迹与骤停失速 (StallEvents)
+ *   2) 升级版 2D 包围盒直径判据 Bot 卡死检测 (3.0s 滚动窗口内 max(ΔX, ΔY) < 85cm 且期望移动)
+ *   3) gas.telemetry.mark 手动黑匣子打标即时落盘
+ * 输出：Saved/PlaytestLogs/run_<YYYYMMDD_HHMMSS>.json + 镜像 latest_run.json
+ */
+UCLASS()
+class GAS_API UPlaytestTelemetrySubsystem : public UWorldSubsystem
+{
+	GENERATED_BODY()
+
+public:
+	virtual bool ShouldCreateSubsystem(UObject* Outer) const override;
+	virtual void OnWorldBeginPlay(UWorld& InWorld) override;
+	virtual void Deinitialize() override;
+
+	UFUNCTION(BlueprintCallable, Category = "Playtest|Telemetry")
+	void RecordManualBookmark(const FString& Label);
+
+	/** 由兼容关卡 Actor (APlaytestTelemetryRecorder) 同步覆盖配置 */
+	void ApplyConfigOverride(float InSampleIntervalSec, float InBotStuckWindowSec, float InBotStuckBoxSpanCm, const FString& InOutputRelativePath);
+
+	float SampleIntervalSec = 0.25f;
+	float StallPrevSpeedThreshold = 900.0f;
+	float StallDropSpeedThreshold = 350.0f;
+	float StallCooldownSec = 0.75f;
+	float BotStuckWindowSec = 3.0f;
+	float BotStuckBoxSpanCm = 85.0f;
+	FString OutputRelativePath = TEXT("PlaytestLogs/latest_run.json");
+
+private:
+	struct FPathSample
+	{
+		double TimeSec = 0.0;
+		FVector Location = FVector::ZeroVector;
+		float Speed2D = 0.0f;
+		bool bIsDashing = false;
+		bool bIsOverdrive = false;
+	};
+
+	struct FStallEvent
+	{
+		double TimeSec = 0.0;
+		FVector Location = FVector::ZeroVector;
+		float PrevSpeed2D = 0.0f;
+		float NewSpeed2D = 0.0f;
+		bool bWasDashing = false;
+		bool bWasOverdrive = false;
+	};
+
+	struct FBotBlackBoxSnapshot
+	{
+		double TimeSec = 0.0;
+		FString Label;
+		FString BotName;
+		FString BotClass;
+		FVector Location = FVector::ZeroVector;
+		float Vel2D = 0.0f;
+		float MaxWalkSpeed = 0.0f;
+		FString MoveStatus;
+		FString ActiveTags;
+		FString ActiveGA;
+		FString PlayingMontage;
+		FString MontageSlot;
+		FString DroneMode;
+		bool bAeonixPending = false;
+		float NoLOSSec = 0.0f;
+		float DistToPlayerCm = -1.0f;
+		bool bHasLOS = false;
+		float StuckDurationSec = 0.0f;
+	};
+
+	struct FBotWindowSample
+	{
+		double RealTimeSec = 0.0;
+		FVector2D Pos2D = FVector2D::ZeroVector;
+	};
+
+	struct FBotTrackState
+	{
+		TArray<FBotWindowSample> RollingSamples;
+		double StuckStartRealTime = -1.0;
+		bool bReportedCurrentStuck = false;
+	};
+
+	FTimerHandle SampleTimerHandle;
+	double SessionStartRealTimeSec = 0.0;
+	double LastSampleRealTimeSec = 0.0;
+	FString RecordedMapName;
+	FString RunTimestampSuffix;
+
+	bool bHasPrevPlayerSample = false;
+	FVector PrevPlayerLoc = FVector::ZeroVector;
+	float PrevPlayerSpeed2D = 0.0f;
+	bool bPrevWasDashing = false;
+	bool bPrevWasOverdrive = false;
+	double LastStallRecordedRealTime = -100.0;
+
+	TArray<FPathSample> PlayerPath;
+	TArray<FStallEvent> StallEvents;
+	TArray<FBotBlackBoxSnapshot> BotStuckEvents;
+	TArray<FBotBlackBoxSnapshot> ManualBookmarks;
+	TMap<FObjectKey, FBotTrackState> BotTrackStates;
+
+	void SampleTelemetryTick();
+	FBotBlackBoxSnapshot CaptureBotSnapshot(UWorld* World, APawn* Bot, double ElapsedSec, const FVector& PlayerLoc, bool bHavePlayerLoc, const FString& Label, float StuckDurationSec) const;
+	void WriteTelemetryJson() const;
+};
+
+/**
+ * 兼容旧关卡摆放的遥测配置 Actor（不再重复采样，仅转发配置至 UPlaytestTelemetrySubsystem）
  */
 UCLASS(Blueprintable, ClassGroup = (LevelDesign))
 class GAS_API APlaytestTelemetryRecorder : public AActor
@@ -23,102 +130,37 @@ class GAS_API APlaytestTelemetryRecorder : public AActor
 public:
 	APlaytestTelemetryRecorder();
 
-	/** 采样周期（秒），默认 0.25s */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Playtest|Telemetry", meta = (ClampMin = "0.05", UIMin = "0.1"))
 	float SampleIntervalSec = 0.25f;
 
-	/** 触发撞墙失速判定的前一帧最小水平速度 (cm/s) */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Playtest|Telemetry")
 	float StallPrevSpeedThreshold = 900.0f;
 
-	/** 触发撞墙失速判定的当前帧最大水平速度 (cm/s) */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Playtest|Telemetry")
 	float StallDropSpeedThreshold = 350.0f;
 
-	/** 两次 StallEvent 记录之间的最小防抖间隔（秒） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Playtest|Telemetry", meta = (ClampMin = "0.1"))
 	float StallCooldownSec = 0.75f;
 
-	/** 判定敌方 Bot 卡死的连续停留时间阈值（秒） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Playtest|Telemetry", meta = (ClampMin = "0.5"))
 	float BotStuckWindowSec = 3.0f;
 
-	/** 判定敌方 Bot 有效位移的最小距离阈值 (cm) */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Playtest|Telemetry", meta = (ClampMin = "5.0"))
-	float BotStuckMoveThresholdCm = 50.0f;
+	float BotStuckMoveThresholdCm = 85.0f;
 
-	/** 默认忽略固定炮塔型敌人 (Turret)，避免原地蓄力射击被误报为卡死 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Playtest|Telemetry")
-	bool bIgnoreTurretsForStuck = true;
+	bool bIgnoreTurretsForStuck = false;
 
-	/** 仅在编辑器 PIE 会话中记录；关闭时在 Standalone Preview 窗口同样生效 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Playtest|Telemetry")
 	bool bRecordOnlyInPIE = false;
 
-	/** 相对 Saved/ 目录的 JSON 输出路径 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Playtest|Telemetry")
 	FString OutputRelativePath = TEXT("PlaytestLogs/latest_run.json");
 
 protected:
 	virtual void BeginPlay() override;
-	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 private:
 	UPROPERTY(VisibleAnywhere, Category = "Playtest|Telemetry")
 	TObjectPtr<UTextRenderComponent> EditorMarkerText;
-
-	struct FPathSample
-	{
-		float TimeSec = 0.0f;
-		FVector Location = FVector::ZeroVector;
-		float Speed2D = 0.0f;
-		bool bIsDashing = false;
-		bool bIsOverdrive = false;
-	};
-
-	struct FStallEvent
-	{
-		float TimeSec = 0.0f;
-		FVector Location = FVector::ZeroVector;
-		float PrevSpeed2D = 0.0f;
-		float NewSpeed2D = 0.0f;
-		bool bWasDashing = false;
-		bool bWasOverdrive = false;
-	};
-
-	struct FBotStuckEvent
-	{
-		float TimeSec = 0.0f;
-		FString BotName;
-		FString BotClass;
-		FVector Location = FVector::ZeroVector;
-		FString MoveStatus;
-		float DistToPlayerCm = 0.0f;
-	};
-
-	struct FBotTrackState
-	{
-		FVector WindowAnchorLoc = FVector::ZeroVector;
-		float AccumulatedIdleSec = 0.0f;
-		bool bReportedCurrentSpot = false;
-	};
-
-	FTimerHandle SampleTimerHandle;
-	float SessionStartTimeSec = 0.0f;
-	FString RecordedMapName;
-
-	bool bHasPrevPlayerSample = false;
-	FVector PrevPlayerLoc = FVector::ZeroVector;
-	float PrevPlayerSpeed2D = 0.0f;
-	bool bPrevWasDashing = false;
-	bool bPrevWasOverdrive = false;
-	float LastStallRecordedTimeSec = -100.0f;
-
-	TArray<FPathSample> PlayerPath;
-	TArray<FStallEvent> StallEvents;
-	TArray<FBotStuckEvent> BotStuckEvents;
-	TMap<FObjectKey, FBotTrackState> BotTrackStates;
-
-	void SampleTelemetryTick();
-	void WriteTelemetryJson() const;
 };

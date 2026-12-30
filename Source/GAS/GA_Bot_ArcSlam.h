@@ -7,6 +7,8 @@
 #include "GameplayTagContainer.h"
 #include "GA_Bot_ArcSlam.generated.h"
 
+class UAnimMontage;
+
 /**
  * 精英怪 3D 抛物线跨层跳砸技能 (UGA_Bot_ArcSlam)
  *
@@ -93,6 +95,9 @@ private:
 
 	UPROPERTY()
 	TWeakObjectPtr<AActor> LockedTarget;
+
+	UPROPERTY(Transient)
+	TWeakObjectPtr<UAnimMontage> ActiveAbilityMontage;
 
 	FTimerHandle WindupTimerHandle;
 	FTimerHandle ImpactCheckTimerHandle;

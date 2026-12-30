@@ -4,11 +4,12 @@
 
 #include "AIController.h"
 #include "AbilitySystemComponent.h"
+#include "CombatEventBusSubsystem.h"
 #include "DoomBaseCharacter.h"
 #include "EnemyAnimBase.h"
 #include "Engine/World.h"
 #include "FPSAnimFunctionLibrary.h"
-#include "GASAudioSubsystem.h"
+#include "GASCoreAssetSettings.h"
 #include "GameFramework/ProjectileMovementComponent.h"
 #include "NiagaraSystem.h"
 #include "TimerManager.h"
@@ -105,7 +106,8 @@ void UGA_Bot_SniperPanicHipfire::ActivateAbility(
 	{
 		Rig->StopSniperGlint();
 		const FGameplayTag PanicTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.SniperPanicHipfire"), false);
-		Rig->PlayDriverActionOrSequence(PanicTag, 1.15f, FName("UpperBody"));
+		float DummyLen = 0.0f;
+		ActiveAbilityMontage = Rig->PlayDriverActionOrSequenceTracked(PanicTag, 1.15f, FName("UpperBody"), DummyLen);
 	}
 
 	World->GetTimerManager().SetTimer(
@@ -183,7 +185,10 @@ void UGA_Bot_SniperPanicHipfire::TickPanicShot()
 	UClass* SpawnClass = ProjectileClass.Get();
 	if (!SpawnClass)
 	{
-		SpawnClass = LoadClass<AActor>(nullptr, TEXT("/Game/bps/gameplayEffect-Ability/equipmentSys/props/projectile/BPA_projectile_GruntPlasma.BPA_projectile_GruntPlasma_C"));
+		if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+		{
+			SpawnClass = CoreAssets->DefaultEnemyPlasmaProjectileClass.LoadSynchronous();
+		}
 	}
 	if (!SpawnClass)
 	{
@@ -221,16 +226,16 @@ void UGA_Bot_SniperPanicHipfire::TickPanicShot()
 		}
 	}
 
-	static TWeakObjectPtr<UNiagaraSystem> CachedMuzzleVFX;
-	if (!CachedMuzzleVFX.IsValid())
+	UNiagaraSystem* MuzzleVFX = nullptr;
+	if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
 	{
-		CachedMuzzleVFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_DragonBreath_MuzzleFlash.NS_DragonBreath_MuzzleFlash"));
+		MuzzleVFX = CoreAssets->DefaultMuzzleFlashVFX.LoadSynchronous();
 	}
 	UFPSAnimFunctionLibrary::CFLF_SpawnMuzzleFlashAndLight(
 		this,
 		Avatar,
 		FName("Socket_Muzzle"),
-		CachedMuzzleVFX.Get(),
+		MuzzleVFX,
 		FLinearColor(0.70f, 0.90f, 1.0f, 1.0f),
 		3000.0f,
 		240.0f,
@@ -238,9 +243,9 @@ void UGA_Bot_SniperPanicHipfire::TickPanicShot()
 		0.36f
 	);
 
-	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 	{
-		AudioSub->PlayGameplaySFX(EGASFeedbackEvent::BotAutoFire, MuzzleLoc, Avatar, 0.85f, FMath::FRandRange(1.14f, 1.24f));
+		EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::BotAutoFire, MuzzleLoc, Avatar, 0.85f, FMath::FRandRange(1.14f, 1.24f));
 	}
 
 	++ShotsFired;
@@ -280,6 +285,11 @@ void UGA_Bot_SniperPanicHipfire::EndAbility(
 			World->GetTimerManager().ClearTimer(ShotTimerHandle);
 			World->GetTimerManager().ClearTimer(RecoveryTimerHandle);
 		}
+		if (UEnemyRigDriverComponent* Rig = Avatar->FindComponentByClass<UEnemyRigDriverComponent>())
+		{
+			Rig->StopDriverMontageIfPlaying(ActiveAbilityMontage.Get(), 0.15f);
+		}
 	}
+	ActiveAbilityMontage.Reset();
 	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
 }

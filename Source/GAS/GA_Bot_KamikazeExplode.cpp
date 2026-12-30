@@ -3,28 +3,29 @@
 #include "GA_Bot_KamikazeExplode.h"
 
 #include "AIController.h"
+#include "AbilitySystemBlueprintLibrary.h"
+#include "AbilitySystemComponent.h"
 #include "Camera/CameraShakeBase.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/MeshComponent.h"
 #include "DoomBaseCharacter.h"
-#include "CombatJuiceSubsystem.h"
+#include "CombatEventBusSubsystem.h"
 #include "DroneFlightComponent.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "FPSAnimFunctionLibrary.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
-#include "GASAudioSubsystem.h"
+#include "GameFramework/ProjectileMovementComponent.h"
+#include "GASCoreAssetSettings.h"
 #include "Kismet/GameplayStatics.h"
-#include "Materials/MaterialInstanceDynamic.h"
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraSystem.h"
+#include "SpiderSwarmMovementComponent.h"
 #include "TimerManager.h"
 
 namespace KamikazeInternal
 {
-	static const FName ParamStrengthSpaced(TEXT("Emissive Strenght"));
-	static const FName ParamStrengthCamel(TEXT("EmissiveStrength"));
-	static const FName ParamTintSpaced(TEXT("Emissive Tint"));
 	static const FName DiveRampLoopKey(TEXT("DroneDiveRamp"));
 }
 
@@ -52,6 +53,12 @@ UGA_Bot_KamikazeExplode::UGA_Bot_KamikazeExplode()
 	{
 		ActivationBlockedTags.AddTag(DeadTag);
 	}
+
+	const FGameplayTag StaggerTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+	if (StaggerTag.IsValid())
+	{
+		ActivationBlockedTags.AddTag(StaggerTag);
+	}
 }
 
 AActor* UGA_Bot_KamikazeExplode::ResolveHostileTarget(AActor* Avatar) const
@@ -78,7 +85,6 @@ AActor* UGA_Bot_KamikazeExplode::ResolveHostileTarget(AActor* Avatar) const
 
 void UGA_Bot_KamikazeExplode::SetupWarningVisuals(AActor* Avatar)
 {
-	CachedMIDs.Reset();
 	ScaledVisualComp.Reset();
 	CachedMeshRelScale = FVector::OneVector;
 	if (!Avatar)
@@ -94,35 +100,18 @@ void UGA_Bot_KamikazeExplode::SetupWarningVisuals(AActor* Avatar)
 			CachedMeshRelScale = SkelMesh->GetRelativeScale3D();
 		}
 	}
-
-	TArray<UMeshComponent*> MeshComps;
-	Avatar->GetComponents<UMeshComponent>(MeshComps);
-	for (UMeshComponent* Mesh : MeshComps)
+	if (!ScaledVisualComp.IsValid())
 	{
-		if (!Mesh || !Mesh->IsVisible())
+		TArray<UMeshComponent*> MeshComps;
+		Avatar->GetComponents<UMeshComponent>(MeshComps);
+		for (UMeshComponent* Mesh : MeshComps)
 		{
-			continue;
-		}
-		if (!ScaledVisualComp.IsValid())
-		{
-			ScaledVisualComp = Mesh;
-			CachedMeshRelScale = Mesh->GetRelativeScale3D();
-		}
-
-		const int32 NumMats = Mesh->GetNumMaterials();
-		for (int32 SlotIdx = 0; SlotIdx < NumMats; ++SlotIdx)
-		{
-			UMaterialInstanceDynamic* MID = Mesh->CreateDynamicMaterialInstance(SlotIdx);
-			if (!MID)
+			if (Mesh && Mesh->IsVisible())
 			{
-				continue;
+				ScaledVisualComp = Mesh;
+				CachedMeshRelScale = Mesh->GetRelativeScale3D();
+				break;
 			}
-			FCachedMIDState State;
-			State.MID = MID;
-			MID->GetScalarParameterValue(FMaterialParameterInfo(KamikazeInternal::ParamStrengthSpaced), State.OrigStrengthA);
-			MID->GetScalarParameterValue(FMaterialParameterInfo(KamikazeInternal::ParamStrengthCamel), State.OrigStrengthB);
-			MID->GetVectorParameterValue(FMaterialParameterInfo(KamikazeInternal::ParamTintSpaced), State.OrigTint);
-			CachedMIDs.Add(State);
 		}
 	}
 }
@@ -133,23 +122,13 @@ void UGA_Bot_KamikazeExplode::RestoreWarningVisuals(AActor* Avatar)
 	{
 		Comp->SetRelativeScale3D(CachedMeshRelScale);
 	}
-	for (const FCachedMIDState& State : CachedMIDs)
-	{
-		if (UMaterialInstanceDynamic* MID = State.MID.Get())
-		{
-			MID->SetScalarParameterValue(KamikazeInternal::ParamStrengthSpaced, State.OrigStrengthA);
-			MID->SetScalarParameterValue(KamikazeInternal::ParamStrengthCamel, State.OrigStrengthB);
-			MID->SetVectorParameterValue(KamikazeInternal::ParamTintSpaced, State.OrigTint);
-		}
-	}
 	if (Avatar)
 	{
-		if (UCombatJuiceSubsystem* JuiceSub = Avatar->GetWorld() ? Avatar->GetWorld()->GetSubsystem<UCombatJuiceSubsystem>() : nullptr)
+		if (UCombatEventBusSubsystem* EventBus = Avatar->GetWorld() ? Avatar->GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
 		{
-			JuiceSub->SetWarningPulseCPD(Avatar, 0.0f);
+			EventBus->BroadcastWarningPulse(Avatar, 0.0f);
 		}
 	}
-	CachedMIDs.Reset();
 	ScaledVisualComp.Reset();
 }
 
@@ -162,23 +141,17 @@ void UGA_Bot_KamikazeExplode::TickWarningVisuals()
 
 	WarningElapsedSeconds += 0.03f;
 	const float FlashAlpha = 0.5f + 0.5f * FMath::Sin(WarningElapsedSeconds * 28.0f);
-	const float EmissiveVal = FMath::Lerp(1.5f, WarningPulseMaxStrength, FlashAlpha);
 
 	if (AActor* Avatar = GetAvatarActorFromActorInfo())
 	{
-		if (UCombatJuiceSubsystem* JuiceSub = Avatar->GetWorld() ? Avatar->GetWorld()->GetSubsystem<UCombatJuiceSubsystem>() : nullptr)
+		if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar); DoomChar && DoomChar->bIsDead)
 		{
-			JuiceSub->SetWarningPulseCPD(Avatar, FlashAlpha);
+			K2_EndAbility();
+			return;
 		}
-	}
-
-	for (const FCachedMIDState& State : CachedMIDs)
-	{
-		if (UMaterialInstanceDynamic* MID = State.MID.Get())
+		if (UCombatEventBusSubsystem* EventBus = Avatar->GetWorld() ? Avatar->GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
 		{
-			MID->SetScalarParameterValue(KamikazeInternal::ParamStrengthSpaced, EmissiveVal);
-			MID->SetScalarParameterValue(KamikazeInternal::ParamStrengthCamel, EmissiveVal);
-			MID->SetVectorParameterValue(KamikazeInternal::ParamTintSpaced, WarningPulseColor);
+			EventBus->BroadcastWarningPulse(Avatar, FlashAlpha);
 		}
 	}
 
@@ -202,12 +175,6 @@ void UGA_Bot_KamikazeExplode::ActivateAbility(
 	AttackElapsedSeconds = 0.0f;
 	DiveBeepAccumSec = 0.0f;
 
-	if (!CommitAbility(Handle, ActorInfo, ActivationInfo))
-	{
-		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
-		return;
-	}
-
 	AActor* Avatar = GetAvatarActorFromActorInfo();
 	UWorld* World = Avatar ? Avatar->GetWorld() : nullptr;
 	if (!Avatar || !World)
@@ -216,8 +183,20 @@ void UGA_Bot_KamikazeExplode::ActivateAbility(
 		return;
 	}
 
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar); DoomChar && DoomChar->bIsDead)
+	{
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
+	}
+
 	AActor* Target = ResolveHostileTarget(Avatar);
 	if (!Target)
+	{
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
+	}
+
+	if (!CommitAbility(Handle, ActorInfo, ActivationInfo))
 	{
 		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
 		return;
@@ -240,10 +219,10 @@ void UGA_Bot_KamikazeExplode::ActivateAbility(
 			FlightComp->SetExternalFlightOverride(true, FMath::Max(DiveEndSpeed, DiveClimbSpeed) + 250.0f);
 			FlightComp->SetHoverAudioSuppressedForDive(true, false);
 		}
-		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 		{
-			AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneDiveLock, Avatar->GetActorLocation(), Avatar, 1.25f, 1.0f);
-			AudioSub->TriggerThreatPriorityDuck(DiveClimbDurationSeconds + DiveApexHangSeconds + MaxAttackSeconds, 0.45f, 0.65f);
+			EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::DroneDiveLock, Avatar->GetActorLocation(), Avatar, 1.25f, 1.0f);
+			EventBus->BroadcastThreatPriorityDuck(DiveClimbDurationSeconds + DiveApexHangSeconds + MaxAttackSeconds, 0.45f, 0.65f);
 		}
 
 		// 审计修正 #3：以玩家为基准反推 50°–65° 伏击制高点（无论 6m 还是 14m 触发，均落在玩家抬头可控扇区）
@@ -286,9 +265,20 @@ void UGA_Bot_KamikazeExplode::ActivateAbility(
 			DiveApexLocation = LosApexHit.ImpactPoint + LosApexHit.ImpactNormal * 80.0f;
 		}
 	}
-	else if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	else
 	{
-		AudioSub->PlayGameplaySFX(EGASFeedbackEvent::SpiderLeapAlarm, Avatar->GetActorLocation(), Avatar, 1.15f, FMath::FRandRange(0.96f, 1.06f));
+		ActiveSpiderVariant = ESpiderKamikazeVariant::Standard;
+		if (const USpiderSwarmMovementComponent* SpiderComp = Avatar->FindComponentByClass<USpiderSwarmMovementComponent>())
+		{
+			ActiveSpiderVariant = SpiderComp->GetSpiderVariant();
+		}
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
+		{
+			const float AlarmPitch = (ActiveSpiderVariant == ESpiderKamikazeVariant::InstantProximity)
+				? 1.38f
+				: (ActiveSpiderVariant == ESpiderKamikazeVariant::InstantLeap ? 1.22f : FMath::FRandRange(0.96f, 1.06f));
+			EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::SpiderLeapAlarm, Avatar->GetActorLocation(), Avatar, 1.15f, AlarmPitch);
+		}
 	}
 
 	SetupWarningVisuals(Avatar);
@@ -313,11 +303,20 @@ void UGA_Bot_KamikazeExplode::ActivateAbility(
 	}
 	else
 	{
+		float EffectiveWarningSec = WarningSeconds;
+		if (ActiveSpiderVariant == ESpiderKamikazeVariant::InstantLeap)
+		{
+			EffectiveWarningSec = InstantLeapWarningSeconds;
+		}
+		else if (ActiveSpiderVariant == ESpiderKamikazeVariant::InstantProximity)
+		{
+			EffectiveWarningSec = InstantProximityWarningSeconds;
+		}
 		World->GetTimerManager().SetTimer(
 			WarningTimerHandle,
 			this,
 			&UGA_Bot_KamikazeExplode::OnWarningFinished,
-			FMath::Max(0.05f, WarningSeconds),
+			FMath::Max(0.05f, EffectiveWarningSec),
 			false
 		);
 	}
@@ -393,6 +392,11 @@ void UGA_Bot_KamikazeExplode::EnterApexHang()
 		K2_EndAbility();
 		return;
 	}
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar); DoomChar && DoomChar->bIsDead)
+	{
+		K2_EndAbility();
+		return;
+	}
 
 	if (ACharacter* Char = Cast<ACharacter>(Avatar))
 	{
@@ -431,6 +435,11 @@ void UGA_Bot_KamikazeExplode::OnWarningFinished()
 		K2_EndAbility();
 		return;
 	}
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar); DoomChar && DoomChar->bIsDead)
+	{
+		K2_EndAbility();
+		return;
+	}
 
 	AActor* Target = LockedTarget.Get();
 	if (!IsValid(Target))
@@ -464,24 +473,42 @@ void UGA_Bot_KamikazeExplode::OnWarningFinished()
 			}
 			Avatar->SetActorRotation(FRotator(0.0f, Dir3D.Rotation().Yaw, 0.0f));
 			DiveStartDistCm = FMath::Max(250.0f, FVector::Dist(AvatarLoc, TargetLoc));
+			ActiveMaxAttackSeconds = FMath::Max(MaxAttackSeconds, (DiveStartDistCm / 1550.0f) + 0.35f);
 			DiveBeepAccumSec = 0.0f;
-			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+			if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 			{
-				AudioSub->StartManagedLoop(Avatar, EGASFeedbackEvent::DroneDiveRampLoop, KamikazeInternal::DiveRampLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.03f, 1.15f);
-				AudioSub->SetManagedLoopPitchAndVolume(Avatar, KamikazeInternal::DiveRampLoopKey, DiveRampPitchStart, 1.0f, 0.02f);
-				AudioSub->SetManagedLoopLowPassFilter(Avatar, KamikazeInternal::DiveRampLoopKey, 20000.0f);
+				EventBus->BroadcastManagedLoop(Avatar, true, EGASFeedbackEvent::DroneDiveRampLoop, KamikazeInternal::DiveRampLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.03f, 1.0f);
+				EventBus->BroadcastManagedLoopModulation(Avatar, KamikazeInternal::DiveRampLoopKey, NAME_None, 0.0f, DiveRampPitchStart, 0.95f, 20000.0f);
 			}
+		}
+		else if (ActiveSpiderVariant == ESpiderKamikazeVariant::InstantProximity)
+		{
+			if (IsValid(Target) && FVector::Dist(AvatarLoc, TargetLoc) <= InstantProximityDirectDetonateDistCm)
+			{
+				DetonateAndSelfDestruct();
+				return;
+			}
+			FVector Dir2D(TargetLoc.X - AvatarLoc.X, TargetLoc.Y - AvatarLoc.Y, 0.0f);
+			Dir2D = Dir2D.GetSafeNormal2D();
+			if (Dir2D.IsNearlyZero())
+			{
+				Dir2D = Avatar->GetActorForwardVector().GetSafeNormal2D();
+			}
+			Avatar->SetActorRotation(FRotator(0.0f, Dir2D.Rotation().Yaw, 0.0f));
+			Char->LaunchCharacter(Dir2D * (GroundLungeSpeed * 1.15f) + FVector(0.0f, 0.0f, GroundLungeZ * 0.7f), true, true);
+			ActiveMaxAttackSeconds = 0.28f;
 		}
 		else if (bUseBallisticLeap)
 		{
-			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+			if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 			{
-				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::SpiderJump, AvatarLoc, Avatar, 1.15f, FMath::FRandRange(0.95f, 1.08f));
+				EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::SpiderJump, AvatarLoc, Avatar, 1.15f, FMath::FRandRange(0.95f, 1.08f));
 			}
 			const float Dist2D = FVector::Dist2D(AvatarLoc, TargetLoc);
 			if (Dist2D >= BallisticPointBlankDistCm)
 			{
-				const float T = FMath::Max(0.30f, BallisticFlightTimeSeconds);
+				const float VariantTimeMult = (ActiveSpiderVariant == ESpiderKamikazeVariant::InstantLeap) ? 0.80f : 1.0f;
+				const float T = FMath::Max(ActiveSpiderVariant == ESpiderKamikazeVariant::InstantLeap ? 0.45f : 0.30f, BallisticFlightTimeSeconds * VariantTimeMult);
 				float GravityMag = 980.0f;
 				if (const UCharacterMovementComponent* CMC = Char->GetCharacterMovement())
 				{
@@ -532,9 +559,9 @@ void UGA_Bot_KamikazeExplode::OnWarningFinished()
 		}
 		else
 		{
-			if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+			if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 			{
-				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::SpiderJump, AvatarLoc, Avatar, 1.10f, FMath::FRandRange(0.95f, 1.08f));
+				EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::SpiderJump, AvatarLoc, Avatar, 1.10f, FMath::FRandRange(0.95f, 1.08f));
 			}
 			FVector Dir2D(TargetLoc.X - AvatarLoc.X, TargetLoc.Y - AvatarLoc.Y, 0.0f);
 			Dir2D = Dir2D.GetSafeNormal2D();
@@ -622,13 +649,12 @@ void UGA_Bot_KamikazeExplode::TickDiveAndProximity()
 				MoveComp->Velocity = CurDir * CurDiveSpeed;
 				Avatar->SetActorRotation(FRotator(0.0f, CurDir.Rotation().Yaw, 0.0f));
 
-				// 三段式第 2 段：末端加速攀升音高飙升 (1.0->2.05) + 急促蜂鸣 pulse
-				if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+				// 三段式第 2 段：末端加速攀升音高飙升 + 急促蜂鸣 pulse
+				if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 				{
 					const float RampPitch = FMath::Lerp(DiveRampPitchStart, DiveRampPitchEnd, Progress);
 					const float RampVol = FMath::Lerp(1.0f, 1.45f, Progress);
-					AudioSub->SetManagedLoopPitchAndVolume(Avatar, KamikazeInternal::DiveRampLoopKey, RampPitch, RampVol, 0.02f);
-					AudioSub->SetManagedLoopLowPassFilter(Avatar, KamikazeInternal::DiveRampLoopKey, 20000.0f);
+					EventBus->BroadcastManagedLoopModulation(Avatar, KamikazeInternal::DiveRampLoopKey, NAME_None, 0.0f, RampPitch, RampVol, 20000.0f);
 
 					DiveBeepAccumSec += StepDt;
 					const float BeepInterval = FMath::Lerp(DiveBeepIntervalStart, DiveBeepIntervalEnd, Progress);
@@ -636,16 +662,37 @@ void UGA_Bot_KamikazeExplode::TickDiveAndProximity()
 					{
 						DiveBeepAccumSec = 0.0f;
 						const float BeepPitch = FMath::Lerp(1.0f, 1.58f, Progress);
-						AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneDiveBeep, AvatarLoc, Avatar, 1.15f, BeepPitch);
+						EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::DroneDiveBeep, AvatarLoc, Avatar, 1.15f, BeepPitch);
 					}
 				}
 
-				// 前向 40cm 球形碰撞预判，撞墙或撞玩家立刻引爆
-				FHitResult Hit;
+				// 前向 40cm 球形碰撞预判：忽略友军 Pawn 与弹丸，仅撞墙/世界几何体或敌对 Pawn 引爆
+				TArray<FHitResult> Hits;
 				FCollisionQueryParams Params(TEXT("KamikazeDiveSweep"), false, Avatar);
 				Params.AddIgnoredActor(Avatar);
-				const bool bBlocked = World->SweepSingleByChannel(
-					Hit,
+				static const FGameplayTag PlayerTeamTag = FGameplayTag::RequestGameplayTag(FName("Team.Player"), false);
+				for (TActorIterator<APawn> It(World); It; ++It)
+				{
+					APawn* CandidatePawn = *It;
+					if (!CandidatePawn || CandidatePawn == Avatar)
+					{
+						continue;
+					}
+					bool bIsPlayerPawn = CandidatePawn->IsPlayerControlled();
+					if (!bIsPlayerPawn && PlayerTeamTag.IsValid())
+					{
+						if (const UAbilitySystemComponent* CandASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(CandidatePawn))
+						{
+							bIsPlayerPawn = CandASC->HasMatchingGameplayTag(PlayerTeamTag);
+						}
+					}
+					if (!bIsPlayerPawn)
+					{
+						Params.AddIgnoredActor(CandidatePawn);
+					}
+				}
+				const bool bSwept = World->SweepMultiByChannel(
+					Hits,
 					AvatarLoc,
 					AvatarLoc + CurDir * 40.0f,
 					FQuat::Identity,
@@ -653,10 +700,22 @@ void UGA_Bot_KamikazeExplode::TickDiveAndProximity()
 					FCollisionShape::MakeSphere(45.0f),
 					Params
 				);
-				if (bBlocked)
+				if (bSwept)
 				{
-					DetonateAndSelfDestruct();
-					return;
+					for (const FHitResult& Hit : Hits)
+					{
+						if (!Hit.bBlockingHit)
+						{
+							continue;
+						}
+						AActor* HitActor = Hit.GetActor();
+						if (HitActor && HitActor->FindComponentByClass<UProjectileMovementComponent>())
+						{
+							continue;
+						}
+						DetonateAndSelfDestruct();
+						return;
+					}
 				}
 			}
 		}
@@ -727,9 +786,9 @@ void UGA_Bot_KamikazeExplode::DetonateAndSelfDestruct()
 				MoveComp->StopMovementImmediately();
 			}
 		}
-		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 		{
-			AudioSub->StopManagedLoop(Avatar, KamikazeInternal::DiveRampLoopKey, 0.0f);
+			EventBus->BroadcastManagedLoop(Avatar, false, EGASFeedbackEvent::None, KamikazeInternal::DiveRampLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.0f, 1.0f);
 		}
 		if (UDroneFlightComponent* FlightComp = Avatar->FindComponentByClass<UDroneFlightComponent>())
 		{
@@ -762,18 +821,21 @@ void UGA_Bot_KamikazeExplode::ExecuteFinalDetonation()
 	if (Avatar && World)
 	{
 		const FVector Center = Avatar->GetActorLocation();
-		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 		{
-			AudioSub->StopManagedLoop(Avatar, KamikazeInternal::DiveRampLoopKey, 0.0f);
+			EventBus->BroadcastManagedLoop(Avatar, false, EGASFeedbackEvent::None, KamikazeInternal::DiveRampLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.0f, 1.0f);
 			if (bIs3DDive)
 			{
-				AudioSub->PlayGameplaySFX(EGASFeedbackEvent::DroneDeathExplode, Center, Avatar, 1.35f, FMath::FRandRange(0.95f, 1.05f));
+				EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::DroneDeathExplode, Center, Avatar, 1.35f, FMath::FRandRange(0.95f, 1.05f));
 			}
 		}
 		UNiagaraSystem* VFX = ExplosionVFX.Get();
 		if (!VFX)
 		{
-			VFX = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Core/VFX/NS_ImpactSparks_Armor.NS_ImpactSparks_Armor"));
+			if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+			{
+				VFX = CoreAssets->DefaultImpactSparksVFX.LoadSynchronous();
+			}
 		}
 		if (VFX)
 		{
@@ -803,7 +865,10 @@ void UGA_Bot_KamikazeExplode::ExecuteFinalDetonation()
 		TSubclassOf<UCameraShakeBase> ShakeClass = ExplosionCameraShakeClass;
 		if (!ShakeClass)
 		{
-			ShakeClass = LoadClass<UCameraShakeBase>(nullptr, TEXT("/Game/Core/Feedback/cameraShake/CS_Explosion.CS_Explosion_C"));
+			if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+			{
+				ShakeClass = CoreAssets->DefaultExplosionCameraShakeClass.LoadSynchronous();
+			}
 		}
 		if (ShakeClass)
 		{
@@ -856,9 +921,9 @@ void UGA_Bot_KamikazeExplode::EndAbility(
 		World->GetTimerManager().ClearTimer(ApexHangTimerHandle);
 		World->GetTimerManager().ClearTimer(AttackTickTimerHandle);
 		World->GetTimerManager().ClearTimer(DetonationCutoutTimerHandle);
-		if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 		{
-			AudioSub->StopManagedLoop(Avatar, KamikazeInternal::DiveRampLoopKey, 0.02f);
+			EventBus->BroadcastManagedLoop(Avatar, false, EGASFeedbackEvent::None, KamikazeInternal::DiveRampLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.02f, 1.0f);
 		}
 	}
 

@@ -13,12 +13,19 @@
 #include "AbilitySystemInterface.h"
 #include "AbilitySystemComponent.h"
 #include "AbilitySystemBlueprintLibrary.h"
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "DoomAttributeSet.h"
 #include "DoomBaseCharacter.h"
 #include "DroneFlightComponent.h"
 #include "EnemyAnimBase.h"
+#include "SpiderSwarmMovementComponent.h"
 #include "EnemyCombatDirector.h"
+#include "GASDevDebugSubsystem.h"
 #include "BotEQSContexts.h"
+#include "BotTacticalProfile.h"
+#include "GASCoreAssetSettings.h"
 #include "GA_Bot_ToggleDeployStance.h"
 #include "EnvironmentQuery/EnvQuery.h"
 #include "AIController.h"
@@ -26,6 +33,7 @@
 #include "NavigationSystem.h"
 #include "NavFilters/NavigationQueryFilter.h"
 #include "EngineUtils.h"
+#include "VisualLogger/VisualLogger.h"
 
 // ----------------------------------------------------------------------------
 // 单节点视线遮挡与前向夹角对准检测 (CFLF_CheckAimAndLineOfSight)
@@ -325,6 +333,10 @@ bool UFPSAnimFunctionLibrary::CFLF_PickBestEnemyMove(
 
 	TArray<FMoveCandidate> Candidates;
 	float TotalWeight = 0.0f;
+	static const FGameplayTag KamikazeMoveTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.Kamikaze"), false);
+	const AActor* SelfAvatar = EnemyASC ? EnemyASC->GetAvatarActor() : nullptr;
+	const UDroneFlightComponent* SelfDrone = SelfAvatar ? SelfAvatar->FindComponentByClass<UDroneFlightComponent>() : nullptr;
+	const USpiderSwarmMovementComponent* SelfSpider = SelfAvatar ? SelfAvatar->FindComponentByClass<USpiderSwarmMovementComponent>() : nullptr;
 
 	for (int32 i = 0; i < MovesetData->Moves.Num(); ++i)
 	{
@@ -389,6 +401,19 @@ bool UFPSAnimFunctionLibrary::CFLF_PickBestEnemyMove(
 		if (Rule.BlockedTags.Num() > 0)
 		{
 			if (EnemyASC && EnemyASC->HasAnyMatchingGameplayTags(Rule.BlockedTags))
+			{
+				continue;
+			}
+		}
+
+		// 6b. Phase 2 变体/前置距离门控（Kamikaze 无人机 3 原型 & 蜘蛛短引信贴脸变体）
+		if (KamikazeMoveTag.IsValid() && Rule.MoveTag == KamikazeMoveTag)
+		{
+			if (SelfDrone && SelfDrone->bIsKamikazeDrone && !SelfDrone->IsReadyToTriggerKamikazeDiveAtDistance(CombatInfo.Distance2D))
+			{
+				continue;
+			}
+			if (SelfSpider && SelfSpider->GetSpiderVariant() == ESpiderKamikazeVariant::InstantProximity && Rule.MinDistance >= 200.0f)
 			{
 				continue;
 			}
@@ -729,6 +754,18 @@ void UFPSAnimFunctionLibrary::CFLF_MoveBotToTargetOrFlight(
 	{
 		return;
 	}
+	if (const ADoomBaseCharacter* TargetDoom = Cast<ADoomBaseCharacter>(TargetActor); TargetDoom && TargetDoom->bIsDead)
+	{
+		return;
+	}
+	if (const UAbilitySystemComponent* TargetASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(TargetActor))
+	{
+		static const FGameplayTag DeadTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"), false);
+		if (DeadTag.IsValid() && TargetASC->HasMatchingGameplayTag(DeadTag))
+		{
+			return;
+		}
+	}
 
 	if (APawn* Pawn = AIController->GetPawn())
 	{
@@ -792,7 +829,8 @@ bool UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(
 	AAIController* AIController,
 	AActor* TargetActor,
 	float StrafeDistanceCm,
-	float CooldownSeconds)
+	float CooldownSeconds,
+	bool bAllowWhileAttacking)
 {
 	if (!AIController || !IsValid(TargetActor))
 	{
@@ -818,12 +856,37 @@ bool UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(
 		return false;
 	}
 
+	// 读取 Bot MoveStyle：绝不让远程/狙击/炮台在缺令牌时被强制冲进 1.2m 近战！
+	EEnemyMoveStyle MoveStyle = EEnemyMoveStyle::Skirmish;
+	if (const FProperty* MoveStyleProp = FindFProperty<FProperty>(BotPawn->GetClass(), TEXT("MoveStyle")))
+	{
+		const void* ValPtr = MoveStyleProp->ContainerPtrToValuePtr<void>(BotPawn);
+		if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(MoveStyleProp))
+		{
+			if (const FNumericProperty* Under = EnumProp->GetUnderlyingProperty())
+			{
+				MoveStyle = static_cast<EEnemyMoveStyle>(Under->GetUnsignedIntPropertyValue(ValPtr));
+			}
+		}
+		else if (const FByteProperty* ByteProp = CastField<FByteProperty>(MoveStyleProp))
+		{
+			MoveStyle = static_cast<EEnemyMoveStyle>(ByteProp->GetPropertyValue(ValPtr));
+		}
+	}
+	if (MoveStyle == EEnemyMoveStyle::Stationary)
+	{
+		AIController->SetFocus(TargetActor);
+		return false;
+	}
+
 	if (const UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotPawn))
 	{
 		static const FGameplayTag AttackingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Attacking"), false);
 		static const FGameplayTag StaggeredTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
-		if ((AttackingTag.IsValid() && ASC->HasMatchingGameplayTag(AttackingTag))
-			|| (StaggeredTag.IsValid() && ASC->HasMatchingGameplayTag(StaggeredTag)))
+		static const FGameplayTag DeployedTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Stance.Deployed"), false);
+		if ((!bAllowWhileAttacking && AttackingTag.IsValid() && ASC->HasMatchingGameplayTag(AttackingTag))
+			|| (StaggeredTag.IsValid() && ASC->HasMatchingGameplayTag(StaggeredTag))
+			|| (DeployedTag.IsValid() && ASC->HasMatchingGameplayTag(DeployedTag)))
 		{
 			return false;
 		}
@@ -840,7 +903,8 @@ bool UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(
 		return false;
 	}
 
-	if (UEnemyCombatDirector* Director = World->GetSubsystem<UEnemyCombatDirector>())
+	UEnemyCombatDirector* Director = World->GetSubsystem<UEnemyCombatDirector>();
+	if (Director)
 	{
 		if (!Director->TryConsumeEQSCooldown(BotPawn, FMath::Max(0.4f, CooldownSeconds)))
 		{
@@ -853,8 +917,8 @@ bool UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(
 	const float AbsHeightDiff = FMath::Abs(TargetLoc.Z - BotLoc.Z);
 	const float Dist2D = FVector::Dist2D(BotLoc, TargetLoc);
 
-	// 关键修复：Chase 怪（如小蜘蛛）若已被甩开或玩家离开当前高台高度，绝不能被锁死在屋顶原地横移，立即重新寻路追下 SmartLink_Drop
-	if (AbsHeightDiff > 110.0f || Dist2D > 360.0f)
+	// 关键修复：仅 Chase 怪（如小蜘蛛/近战）允许远距或高差重新贴脸追击；远程/狙击只做侧移或拉开！
+	if (MoveStyle == EEnemyMoveStyle::Chase && (AbsHeightDiff > 110.0f || Dist2D > 360.0f))
 	{
 		TSubclassOf<UNavigationQueryFilter> FilterClass = AIController->GetDefaultNavigationFilterClass();
 		if (!FilterClass)
@@ -872,6 +936,10 @@ bool UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(
 	const FVector ToTarget2D = (TargetLoc - BotLoc).GetSafeNormal2D();
 	if (ToTarget2D.IsNearlyZero())
 	{
+		if (Director)
+		{
+			Director->RefundEQSCooldown(BotPawn);
+		}
 		return false;
 	}
 
@@ -899,6 +967,10 @@ bool UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(
 			const FVector AltLoc = BotLoc - (RightDir * SideSign) * FMath::Clamp(StrafeDistanceCm, 100.0f, 450.0f);
 			if (!NavSys->ProjectPointToNavigation(AltLoc, Projected, FVector(120.0f, 120.0f, 160.0f)))
 			{
+				if (Director)
+				{
+					Director->RefundEQSCooldown(BotPawn);
+				}
 				return false;
 			}
 		}
@@ -914,7 +986,7 @@ bool UFPSAnimFunctionLibrary::CFLF_StepTokenGuardStrafe(
 			FilterClass = DoomChar->BotNavFilterClass;
 		}
 	}
-	AIController->MoveToLocation(FinalLoc, 45.0f, true, true, false, true, FilterClass, true);
+	AIController->MoveToLocation(FinalLoc, 45.0f, true, true, true, true, FilterClass, true);
 	return true;
 }
 
@@ -946,9 +1018,7 @@ FVector UFPSAnimFunctionLibrary::CFLF_ComputeLeadAimLocation(
 
 namespace BotTacticalUtilityInternal
 {
-	/** 缓存 Wraith 狙击手原始 WalkSpeed，避免反复 1.15x 叠乘导致速度漂移 */
-	static TMap<TWeakObjectPtr<AActor>, float> SniperBaseSpeedCache;
-
+	/** 从 Character CDO 读取无污染的基准 WalkSpeed（根治进程级 static TMap 泄漏与漂移） */
 	static void UpdateSniperKiteSpeed(AActor* BotActor, bool bKitingActive)
 	{
 		ACharacter* Char = Cast<ACharacter>(BotActor);
@@ -958,21 +1028,19 @@ namespace BotTacticalUtilityInternal
 			return;
 		}
 
-		const TWeakObjectPtr<AActor> Key(BotActor);
-		if (bKitingActive)
+		float BaseSpeed = 600.0f;
+		if (const ACharacter* CDOChar = Cast<ACharacter>(Char->GetClass()->GetDefaultObject()))
 		{
-			float* CachedBase = SniperBaseSpeedCache.Find(Key);
-			if (!CachedBase)
+			if (const UCharacterMovementComponent* CDOCMC = CDOChar->GetCharacterMovement())
 			{
-				CachedBase = &SniperBaseSpeedCache.Add(Key, CMC->MaxWalkSpeed);
+				if (CDOCMC->MaxWalkSpeed >= 150.0f)
+				{
+					BaseSpeed = CDOCMC->MaxWalkSpeed;
+				}
 			}
-			CMC->MaxWalkSpeed = FMath::Max(180.0f, (*CachedBase) * 1.15f);
 		}
-		else if (float* CachedBase = SniperBaseSpeedCache.Find(Key))
-		{
-			CMC->MaxWalkSpeed = *CachedBase;
-			SniperBaseSpeedCache.Remove(Key);
-		}
+
+		CMC->MaxWalkSpeed = bKitingActive ? FMath::Max(180.0f, BaseSpeed * 1.15f) : BaseSpeed;
 	}
 
 	static void CancelChargeBeamAndGlint(AActor* BotActor)
@@ -1022,11 +1090,39 @@ void UFPSAnimFunctionLibrary::CFLF_EvaluateBotTacticalIntent(
 		return;
 	}
 
+	const UBotTacticalProfile* Profile = CFLF_GetBotTacticalProfile(BotActor);
+	const bool bEffTurret = Profile ? Profile->bIsDualStanceTurret : bIsDualStanceTurret;
+	const bool bEffSniper = Profile ? Profile->bIsKitingSniper : bIsKitingSniper;
+	const float TurretNoLOSLimit = Profile ? Profile->TurretUndeployNoLOSSec : 1.5f;
+	const float SniperKiteEnterDist = Profile ? Profile->SniperKiteEnterDistCm : 950.0f;
+	const float SniperKiteExitDist = Profile ? Profile->SniperKiteExitDistCm : 1250.0f;
+	const float SniperPanicDist = Profile ? Profile->SniperCornerPanicDistCm : 500.0f;
+
 	UWorld* World = BotActor->GetWorld();
 	UEnemyCombatDirector* Director = World ? World->GetSubsystem<UEnemyCombatDirector>() : nullptr;
+	float PersistentNoLOS = NoLOSDurationSeconds;
+	EBotSquadRole SquadRole = EBotSquadRole::Auto;
 	if (Director)
 	{
 		Director->NotifyTargetSpotted(BotActor);
+		Director->ReportTargetSighting(BotActor, TargetActor, CombatInfo.bHasLineOfSight);
+		SquadRole = Director->GetOrAssignSquadRole(BotActor);
+		PersistentNoLOS = FMath::Max(NoLOSDurationSeconds, Director->UpdateAndGetBotNoLOSDuration(BotActor, CombatInfo.bHasLineOfSight, CurrentWorldTime));
+	}
+
+	if (World)
+	{
+		if (const UGASDevDebugSubsystem* DevSub = World->GetSubsystem<UGASDevDebugSubsystem>())
+		{
+			EEnemyTacticalIntent ForcedIntent;
+			if (DevSub->TryGetForcedIntent(BotActor, ForcedIntent))
+			{
+				OutIntent = ForcedIntent;
+				OutBestScore = 999.0f;
+				bOutShouldCancelChargeBeam = (ForcedIntent == EEnemyTacticalIntent::SniperKiteRetreat || ForcedIntent == EEnemyTacticalIntent::SniperPanicFire || ForcedIntent == EEnemyTacticalIntent::PostShotCover);
+				return;
+			}
+		}
 	}
 
 	UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotActor);
@@ -1035,12 +1131,15 @@ void UFPSAnimFunctionLibrary::CFLF_EvaluateBotTacticalIntent(
 	static const FGameplayTag StaggeredTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
 	static const FGameplayTag DeployedTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Stance.Deployed"), false);
 	static const FGameplayTag SniperKitingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.SniperKiting"), false);
+	static const FGameplayTag PostShotCoverTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.PostShotCover"), false);
+	static const FGameplayTag SummonDroneTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.SummonDrone"), false);
 
 	const bool bStaggered = ASC && StaggeredTag.IsValid() && ASC->HasMatchingGameplayTag(StaggeredTag);
 	const bool bDeployed = ASC && DeployedTag.IsValid() && ASC->HasMatchingGameplayTag(DeployedTag);
+	const bool bPostShotCover = ASC && PostShotCoverTag.IsValid() && ASC->HasMatchingGameplayTag(PostShotCoverTag);
 
 	// GRIM 硬直时强制撤架，绝不永久定身
-	if (bIsDualStanceTurret && bStaggered && bDeployed)
+	if (bEffTurret && bStaggered && bDeployed)
 	{
 		UGA_Bot_ToggleDeployStance::ForceUndeployIfDeployed(BotActor, 480.0f);
 		OutIntent = EEnemyTacticalIntent::NoTokenGuard;
@@ -1055,14 +1154,15 @@ void UFPSAnimFunctionLibrary::CFLF_EvaluateBotTacticalIntent(
 	const bool bCanTakeToken = bHasMove && (!Director || Director->CanRequestAttackToken(BotActor, CandidateMove.TokenType));
 
 	// 1. GRIM.exe 双态重装炮台评分
-	if (bIsDualStanceTurret)
+	if (bEffTurret)
 	{
 		if (bDeployed)
 		{
-			if (NoLOSDurationSeconds > 2.5f || CombatInfo.Distance2D < 650.0f || CombatInfo.AngleToTarget > 100.0f)
+			if (PersistentNoLOS > TurretNoLOSLimit || CombatInfo.Distance2D < 650.0f || CombatInfo.AngleToTarget > 100.0f)
 			{
 				OutIntent = EEnemyTacticalIntent::UndeployStance;
 				OutBestScore = 100.0f;
+				UE_VLOG(BotActor, LogGASAI, Verbose, TEXT("Intent -> UndeployStance (NoLOS=%.2f, Dist=%.0f)"), PersistentNoLOS, CombatInfo.Distance2D);
 				return;
 			}
 			if (bCanTakeToken)
@@ -1077,6 +1177,20 @@ void UFPSAnimFunctionLibrary::CFLF_EvaluateBotTacticalIntent(
 		}
 		else
 		{
+			// D5-A: 若炮台允许召唤无人机且已进战满足延迟，优先补无人机再架枪
+			if (Profile && Profile->bCanSummonDrones && !bAirborne && !bStaggered && CombatInfo.Distance2D >= 450.0f
+				&& Director && Director->CanSummonDrone(BotActor)
+				&& Director->GetBotCombatElapsedSeconds(BotActor) >= Profile->SummonCombatDelaySec)
+			{
+				const float* LastSummon = SummonDroneTag.IsValid() ? LastUsedTimeMap.Find(SummonDroneTag) : nullptr;
+				if (!LastSummon || (CurrentWorldTime - *LastSummon >= Profile->SummonCooldownSec))
+				{
+					OutIntent = EEnemyTacticalIntent::SummonDrone;
+					OutBestScore = 97.0f;
+					return;
+				}
+			}
+
 			const bool bGoodDeployPos = !bAirborne
 				&& CombatInfo.Distance2D >= 900.0f
 				&& CombatInfo.Distance2D <= 2800.0f
@@ -1091,11 +1205,11 @@ void UFPSAnimFunctionLibrary::CFLF_EvaluateBotTacticalIntent(
 		}
 	}
 
-	// 2. Wraith 远距风筝狙击手评分（950 / 1250 cm 迟滞带防抖）
-	if (bIsKitingSniper && ASC && SniperKitingTag.IsValid())
+	// 2. Wraith 远距风筝狙击手评分（4 拍节奏：Perch -> Peek/Charge -> Shoot/PostShotCover -> Kite/Panic）
+	if (bEffSniper && ASC && SniperKitingTag.IsValid())
 	{
 		bool bCurrentlyKiting = ASC->HasMatchingGameplayTag(SniperKitingTag);
-		if (CombatInfo.Distance2D < 950.0f)
+		if (CombatInfo.Distance2D < SniperKiteEnterDist)
 		{
 			if (!bCurrentlyKiting)
 			{
@@ -1104,7 +1218,7 @@ void UFPSAnimFunctionLibrary::CFLF_EvaluateBotTacticalIntent(
 			}
 			bOutShouldCancelChargeBeam = true;
 		}
-		else if (bCurrentlyKiting && CombatInfo.Distance2D >= 1250.0f)
+		else if (bCurrentlyKiting && CombatInfo.Distance2D >= SniperKiteExitDist)
 		{
 			ASC->RemoveLooseGameplayTag(SniperKitingTag);
 			bCurrentlyKiting = false;
@@ -1113,9 +1227,9 @@ void UFPSAnimFunctionLibrary::CFLF_EvaluateBotTacticalIntent(
 
 		if (bCurrentlyKiting)
 		{
-			// 墙角检测：< 500 cm 且后背 220 cm 内有静态墙体阻挡 -> 紧急腰射自卫
+			// 墙角检测：< SniperPanicDist 且后背 220 cm 内有静态墙体阻挡 -> 紧急腰射自卫
 			bool bCornered = false;
-			if (CombatInfo.Distance2D < 500.0f && World)
+			if (CombatInfo.Distance2D < SniperPanicDist && World)
 			{
 				const FVector Away2D = (BotActor->GetActorLocation() - TargetActor->GetActorLocation()).GetSafeNormal2D();
 				if (!Away2D.IsNearlyZero())
@@ -1141,6 +1255,15 @@ void UFPSAnimFunctionLibrary::CFLF_EvaluateBotTacticalIntent(
 			return;
 		}
 
+		// 开火后强制缩掩体（仅在未处于贴脸风筝态时生效，玩家突脸始终优先风筝/腰射！）
+		if (bPostShotCover)
+		{
+			OutIntent = EEnemyTacticalIntent::PostShotCover;
+			OutBestScore = 102.0f;
+			UE_VLOG(BotActor, LogGASAI, Verbose, TEXT("Intent -> PostShotCover (Sniper 4-beat)"));
+			return;
+		}
+
 		if (bCanTakeToken && !bAirborne)
 		{
 			OutIntent = EEnemyTacticalIntent::Attack;
@@ -1151,6 +1274,42 @@ void UFPSAnimFunctionLibrary::CFLF_EvaluateBotTacticalIntent(
 			OutIntent = EEnemyTacticalIntent::PositionFlank;
 			OutBestScore = 75.0f;
 		}
+		return;
+	}
+
+	// 2b. Phase 3 通用高优先级战术意图：D4-A 反掩体驱赶手雷
+	if (Profile && Profile->bCanThrowFlushGrenade && !bAirborne && !bStaggered && !CombatInfo.bHasLineOfSight && Director)
+	{
+		if (Director->CanClaimFlushGrenade(BotActor, Profile->GrenadeFlushNoLOSSec))
+		{
+			OutIntent = EEnemyTacticalIntent::FlushGrenade;
+			OutBestScore = 98.0f;
+			UE_VLOG(BotActor, LogGASAI, Log, TEXT("Intent -> FlushGrenade (SquadNoLOS=%.2fs)"), Director->GetSquadNoLOSSeconds());
+			return;
+		}
+	}
+
+	// 2c. Phase 3 通用高优先级战术意图：D5-A 召唤袭扰无人机（Elite / 母体）
+	if (Profile && Profile->bCanSummonDrones && !bAirborne && !bStaggered && !bDeployed && CombatInfo.Distance2D >= 450.0f && Director)
+	{
+		if (Director->CanSummonDrone(BotActor) && Director->GetBotCombatElapsedSeconds(BotActor) >= Profile->SummonCombatDelaySec)
+		{
+			const float* LastSummon = SummonDroneTag.IsValid() ? LastUsedTimeMap.Find(SummonDroneTag) : nullptr;
+			if (!LastSummon || (CurrentWorldTime - *LastSummon >= Profile->SummonCooldownSec))
+			{
+				OutIntent = EEnemyTacticalIntent::SummonDrone;
+				OutBestScore = 94.0f;
+				UE_VLOG(BotActor, LogGASAI, Log, TEXT("Intent -> SummonDrone (Active=%d)"), Director->GetActiveSummonedDroneCount(BotActor));
+				return;
+			}
+		}
+	}
+
+	// 2d. 通用射后缩掩体支持（若未来有非狙击兵种配置了 PostShotCoverDuration）
+	if (bPostShotCover && !bAirborne && !bStaggered)
+	{
+		OutIntent = EEnemyTacticalIntent::PostShotCover;
+		OutBestScore = 92.0f;
 		return;
 	}
 
@@ -1175,6 +1334,17 @@ void UFPSAnimFunctionLibrary::CFLF_EvaluateBotTacticalIntent(
 	{
 		OutIntent = EEnemyTacticalIntent::PositionFlank;
 		OutBestScore = ScorePosition;
+		if (Director && !CombatInfo.bHasLineOfSight && PersistentNoLOS > 0.65f)
+		{
+			if (SquadRole == EBotSquadRole::Flanker)
+			{
+				Director->TryTriggerSquadBark(BotActor, EGASFeedbackEvent::BotBark_Flanking, 1.15f);
+			}
+			else if (SquadRole == EBotSquadRole::Anchor)
+			{
+				Director->TryTriggerSquadBark(BotActor, EGASFeedbackEvent::BotBark_Advancing, 1.10f);
+			}
+		}
 	}
 }
 
@@ -1199,8 +1369,11 @@ bool UFPSAnimFunctionLibrary::CFLF_ExecuteBotTacticalIntent(
 
 	UWorld* World = BotPawn->GetWorld();
 	UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotPawn);
+	UEnemyCombatDirector* Director = World ? World->GetSubsystem<UEnemyCombatDirector>() : nullptr;
+	const UBotTacticalProfile* Profile = CFLF_GetBotTacticalProfile(BotPawn);
+	const bool bEffSniper = Profile ? Profile->bIsKitingSniper : bIsKitingSniper;
 
-	if (bIsKitingSniper && ASC)
+	if (bEffSniper && ASC)
 	{
 		static const FGameplayTag SniperKitingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.SniperKiting"), false);
 		const bool bActiveKite = SniperKitingTag.IsValid() && ASC->HasMatchingGameplayTag(SniperKitingTag);
@@ -1218,8 +1391,59 @@ bool UFPSAnimFunctionLibrary::CFLF_ExecuteBotTacticalIntent(
 			{
 				FGameplayTagContainer ActivateTags;
 				ActivateTags.AddTag(ToggleTag);
-				ASC->TryActivateAbilitiesByTag(ActivateTags);
-				return true;
+				return ASC->TryActivateAbilitiesByTag(ActivateTags);
+			}
+		}
+		return false;
+
+	case EEnemyTacticalIntent::PostShotCover:
+	{
+		UEnvQuery* Primary = UGASCoreAssetSettings::Get()->DefaultCoverEQSQuery.LoadSynchronous();
+		UEnvQuery* Fallback = SniperRetreatQuery;
+		if (Primary && UBotEQSBlueprintLibrary::CFLF_RunBotTacticalEQS(AIController, Primary, Fallback, 80.0f, 0.65f, false))
+		{
+			UE_VLOG(BotPawn, LogGASAI, Log, TEXT("Execute PostShotCover -> EQS_Bot_Cover"));
+			return true;
+		}
+		if (Fallback && UBotEQSBlueprintLibrary::CFLF_RunBotTacticalEQS(AIController, Fallback, nullptr, 80.0f, 0.65f, false))
+		{
+			UE_VLOG(BotPawn, LogGASAI, Log, TEXT("Execute PostShotCover -> SniperRetreatQuery"));
+			return true;
+		}
+		return CFLF_StepTokenGuardStrafe(AIController, TargetActor, 320.0f, 0.55f);
+	}
+
+	case EEnemyTacticalIntent::FlushGrenade:
+		if (ASC && Director)
+		{
+			static const FGameplayTag ThrowTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.ThrowGrenade"), false);
+			if (ThrowTag.IsValid() && Director->TryClaimFlushGrenade(BotPawn))
+			{
+				FGameplayTagContainer ActivateTags;
+				ActivateTags.AddTag(ThrowTag);
+				if (ASC->TryActivateAbilitiesByTag(ActivateTags))
+				{
+					UE_VLOG(BotPawn, LogGASAI, Log, TEXT("Execute FlushGrenade -> GA_Bot_ThrowGrenade activated"));
+					return true;
+				}
+				Director->RefundFlushGrenadeClaim(BotPawn);
+			}
+		}
+		return false;
+
+	case EEnemyTacticalIntent::SummonDrone:
+		if (ASC)
+		{
+			static const FGameplayTag SummonTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.SummonDrone"), false);
+			if (SummonTag.IsValid())
+			{
+				FGameplayTagContainer ActivateTags;
+				ActivateTags.AddTag(SummonTag);
+				if (ASC->TryActivateAbilitiesByTag(ActivateTags))
+				{
+					UE_VLOG(BotPawn, LogGASAI, Log, TEXT("Execute SummonDrone -> GA_Bot_SummonDrone activated"));
+					return true;
+				}
 			}
 		}
 		return false;
@@ -1228,12 +1452,11 @@ bool UFPSAnimFunctionLibrary::CFLF_ExecuteBotTacticalIntent(
 		BotTacticalUtilityInternal::CancelChargeBeamAndGlint(BotPawn);
 		BotTacticalUtilityInternal::UpdateSniperKiteSpeed(BotPawn, true);
 		AIController->SetFocus(TargetActor);
-		if (SniperRetreatQuery)
+		if (SniperRetreatQuery && UBotEQSBlueprintLibrary::CFLF_RunBotTacticalEQS(AIController, SniperRetreatQuery, nullptr, 80.0f, 0.85f, false))
 		{
-			UBotEQSBlueprintLibrary::CFLF_RunBotTacticalEQS(AIController, SniperRetreatQuery, nullptr, 80.0f, 0.85f, false);
 			return true;
 		}
-		if (World)
+		if (World && AIController->GetMoveStatus() == EPathFollowingStatus::Idle)
 		{
 			const FVector Away2D = (BotPawn->GetActorLocation() - TargetActor->GetActorLocation()).GetSafeNormal2D();
 			if (!Away2D.IsNearlyZero())
@@ -1247,8 +1470,17 @@ bool UFPSAnimFunctionLibrary::CFLF_ExecuteBotTacticalIntent(
 					{
 						RetreatGoal = Projected.Location;
 					}
+					else
+					{
+						const FVector Right2D(-Away2D.Y, Away2D.X, 0.0f);
+						const FVector StrafeCand = BotPawn->GetActorLocation() + Right2D * 420.0f;
+						if (NavSys->ProjectPointToNavigation(StrafeCand, Projected, FVector(220.0f, 220.0f, 200.0f)))
+						{
+							RetreatGoal = Projected.Location;
+						}
+					}
 				}
-				AIController->MoveToLocation(RetreatGoal, 60.0f, true, true, false, true, AIController->GetDefaultNavigationFilterClass(), true);
+				AIController->MoveToLocation(RetreatGoal, 60.0f, true, true, true, true, AIController->GetDefaultNavigationFilterClass(), true);
 				return true;
 			}
 		}
@@ -1263,17 +1495,26 @@ bool UFPSAnimFunctionLibrary::CFLF_ExecuteBotTacticalIntent(
 			{
 				FGameplayTagContainer ActivateTags;
 				ActivateTags.AddTag(PanicTag);
-				ASC->TryActivateAbilitiesByTag(ActivateTags);
-				return true;
+				return ASC->TryActivateAbilitiesByTag(ActivateTags);
 			}
 		}
 		return false;
 
 	case EEnemyTacticalIntent::PositionFlank:
-		if (bIsKitingSniper && SniperPerchQuery)
+		if (bEffSniper && SniperPerchQuery)
 		{
-			UBotEQSBlueprintLibrary::CFLF_RunBotTacticalEQS(AIController, SniperPerchQuery, nullptr, 90.0f, 1.4f, false);
-			return true;
+			return UBotEQSBlueprintLibrary::CFLF_RunBotTacticalEQS(AIController, SniperPerchQuery, nullptr, 90.0f, 1.4f, false);
+		}
+		if (Director && Director->GetAssignedSquadRole(BotPawn) == EBotSquadRole::Anchor)
+		{
+			bool bValidLKP = false;
+			const FVector LKP = Director->GetLastKnownPlayerPos(bValidLKP);
+			if (bValidLKP && Director->GetBotNoLOSDuration(BotPawn) > 1.2f && AIController->GetMoveStatus() == EPathFollowingStatus::Idle)
+			{
+				AIController->MoveToLocation(LKP, 220.0f, true, true, true, true, AIController->GetDefaultNavigationFilterClass(), true);
+				UE_VLOG_SEGMENT(BotPawn, LogGASAI, Verbose, BotPawn->GetActorLocation(), LKP, FColor::Yellow, TEXT("Anchor advancing on LKP"));
+				return true;
+			}
 		}
 		return false;
 
@@ -1285,11 +1526,219 @@ bool UFPSAnimFunctionLibrary::CFLF_ExecuteBotTacticalIntent(
 			AIController->SetFocus(TargetActor);
 			return true;
 		}
-		CFLF_StepTokenGuardStrafe(AIController, TargetActor, 220.0f, 1.4f);
-		return true;
+		return CFLF_StepTokenGuardStrafe(AIController, TargetActor, 220.0f, 1.4f);
 	}
 
 	default:
 		return false;
+	}
+}
+
+UBotTacticalProfile* UFPSAnimFunctionLibrary::CFLF_GetBotTacticalProfile(const AActor* BotActor)
+{
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotActor))
+	{
+		return DoomChar->GetTacticalProfile();
+	}
+	return nullptr;
+}
+
+void UFPSAnimFunctionLibrary::CFLF_NotifyBotPostShotCover(AActor* BotActor)
+{
+	ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotActor);
+	if (!DoomChar || DoomChar->bIsDead)
+	{
+		return;
+	}
+	const UBotTacticalProfile* Profile = DoomChar->GetTacticalProfile();
+	if (!Profile || Profile->PostShotCoverDurationMaxSec <= 0.01f)
+	{
+		return;
+	}
+	const float MinDur = FMath::Max(0.1f, FMath::Min(Profile->PostShotCoverDurationMinSec, Profile->PostShotCoverDurationMaxSec));
+	const float MaxDur = FMath::Max(MinDur, Profile->PostShotCoverDurationMaxSec);
+	const float Duration = FMath::FRandRange(MinDur, MaxDur);
+	DoomChar->StartPostShotCoverWindow(Duration);
+	UE_VLOG(BotActor, LogGASAI, Log, TEXT("Entered PostShotCover for %.2fs"), Duration);
+}
+
+bool UFPSAnimFunctionLibrary::CFLF_CanBotAttemptAttack(
+	AActor* BotActor,
+	AActor* TargetActor,
+	const FEnemyCombatInfo& CombatInfo,
+	const UEnemyMovesetData* MovesetData,
+	const TMap<FGameplayTag, float>& LastUsedTimeMap,
+	float CurrentWorldTime)
+{
+	if (!IsValid(BotActor) || !IsValid(TargetActor) || !MovesetData)
+	{
+		return false;
+	}
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotActor); DoomChar && DoomChar->bIsDead)
+	{
+		return false;
+	}
+	if (CFLF_IsBotAirborneOrLaunching(BotActor))
+	{
+		return false;
+	}
+
+	UWorld* World = BotActor->GetWorld();
+	if (World)
+	{
+		if (const UGASDevDebugSubsystem* DevSub = World->GetSubsystem<UGASDevDebugSubsystem>())
+		{
+			EEnemyTacticalIntent ForcedIntent;
+			if (DevSub->TryGetForcedIntent(BotActor, ForcedIntent))
+			{
+				return ForcedIntent == EEnemyTacticalIntent::Attack;
+			}
+		}
+	}
+
+	UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(BotActor);
+	static const FGameplayTag DeadTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"), false);
+	static const FGameplayTag StaggerTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+	static const FGameplayTag AttackingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Attacking"), false);
+	static const FGameplayTag PostShotCoverTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.PostShotCover"), false);
+	static const FGameplayTag SniperKitingTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.SniperKiting"), false);
+	static const FGameplayTag DeployedTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Stance.Deployed"), false);
+	static const FGameplayTag SummonDroneTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.SummonDrone"), false);
+
+	if (ASC)
+	{
+		if ((DeadTag.IsValid() && ASC->HasMatchingGameplayTag(DeadTag))
+			|| (StaggerTag.IsValid() && ASC->HasMatchingGameplayTag(StaggerTag))
+			|| (AttackingTag.IsValid() && ASC->HasMatchingGameplayTag(AttackingTag))
+			|| (PostShotCoverTag.IsValid() && ASC->HasMatchingGameplayTag(PostShotCoverTag))
+			|| (SniperKitingTag.IsValid() && ASC->HasMatchingGameplayTag(SniperKitingTag)))
+		{
+			return false;
+		}
+	}
+
+	UEnemyCombatDirector* Director = World ? World->GetSubsystem<UEnemyCombatDirector>() : nullptr;
+	const UBotTacticalProfile* Profile = CFLF_GetBotTacticalProfile(BotActor);
+	const bool bDeployed = ASC && DeployedTag.IsValid() && ASC->HasMatchingGameplayTag(DeployedTag);
+
+	if (Profile)
+	{
+		if (Profile->bIsKitingSniper && CombatInfo.Distance2D < Profile->SniperKiteEnterDistCm)
+		{
+			return false;
+		}
+		if (Profile->bIsDualStanceTurret)
+		{
+			const float NoLOS = Director ? Director->GetBotNoLOSDuration(BotActor) : 0.0f;
+			if (bDeployed && (NoLOS > Profile->TurretUndeployNoLOSSec || CombatInfo.Distance2D < 650.0f || CombatInfo.AngleToTarget > 100.0f))
+			{
+				return false;
+			}
+			if (!bDeployed && CombatInfo.Distance2D >= 900.0f && CombatInfo.Distance2D <= 2800.0f && CombatInfo.bHasLineOfSight && CombatInfo.AngleToTarget <= 50.0f)
+			{
+				return false;
+			}
+		}
+		if (Profile->bCanThrowFlushGrenade && !CombatInfo.bHasLineOfSight && Director && Director->CanClaimFlushGrenade(BotActor, Profile->GrenadeFlushNoLOSSec))
+		{
+			return false;
+		}
+		if (Profile->bCanSummonDrones && !bDeployed && CombatInfo.Distance2D >= 450.0f && Director
+			&& Director->CanSummonDrone(BotActor) && Director->GetBotCombatElapsedSeconds(BotActor) >= Profile->SummonCombatDelaySec)
+		{
+			const float* LastSummon = SummonDroneTag.IsValid() ? LastUsedTimeMap.Find(SummonDroneTag) : nullptr;
+			if (!LastSummon || (CurrentWorldTime - *LastSummon >= Profile->SummonCooldownSec))
+			{
+				return false;
+			}
+		}
+	}
+
+	FEnemyMoveRule CandidateMove;
+	if (!CFLF_PickBestEnemyMove(MovesetData, CombatInfo, ASC, LastUsedTimeMap, CurrentWorldTime, CandidateMove))
+	{
+		return false;
+	}
+	return !Director || Director->CanRequestAttackToken(BotActor, CandidateMove.TokenType);
+}
+
+void UFPSAnimFunctionLibrary::CFLF_UpdateBotEvaluatorContext(
+	AAIController* AIController,
+	AActor* BotActor,
+	AActor* TargetActor,
+	const UEnemyMovesetData* MovesetData,
+	EEnemyMoveStyle MoveStyle,
+	const TMap<FGameplayTag, float>& LastUsedTimeMap,
+	float CurrentWorldTime,
+	FEnemyCombatInfo& OutCombatInfo,
+	bool& bOutCanAttemptAttack)
+{
+	OutCombatInfo = FEnemyCombatInfo();
+	bOutCanAttemptAttack = false;
+
+	if (!IsValid(BotActor) || !IsValid(TargetActor))
+	{
+		return;
+	}
+
+	OutCombatInfo = CFLF_GetEnemyCombatInfo(BotActor, TargetActor);
+
+	if (UWorld* World = BotActor->GetWorld())
+	{
+		if (UEnemyCombatDirector* Director = World->GetSubsystem<UEnemyCombatDirector>())
+		{
+			Director->NotifyTargetSpotted(BotActor);
+			Director->ReportTargetSighting(BotActor, TargetActor, OutCombatInfo.bHasLineOfSight);
+			Director->GetOrAssignSquadRole(BotActor);
+		}
+	}
+
+	const UBotTacticalProfile* Profile = CFLF_GetBotTacticalProfile(BotActor);
+	const bool bIsKitingSniper = Profile
+		? Profile->bIsKitingSniper
+		: (MovesetData && MovesetData->GetName().Contains(TEXT("Sniper")));
+
+	if (bIsKitingSniper && AIController)
+	{
+		EEnemyTacticalIntent Intent = EEnemyTacticalIntent::PositionFlank;
+		float BestScore = 0.0f;
+		bool bCancelCharge = false;
+		CFLF_EvaluateBotTacticalIntent(
+			BotActor, TargetActor, OutCombatInfo, MovesetData, MoveStyle, LastUsedTimeMap,
+			CurrentWorldTime, 0.0f, false, true, Intent, BestScore, bCancelCharge);
+		if (bCancelCharge)
+		{
+			CFLF_ExecuteBotTacticalIntent(AIController, TargetActor, Intent, nullptr, nullptr, true);
+		}
+	}
+
+	bOutCanAttemptAttack = CFLF_CanBotAttemptAttack(BotActor, TargetActor, OutCombatInfo, MovesetData, LastUsedTimeMap, CurrentWorldTime);
+}
+
+void UFPSAnimFunctionLibrary::CFLF_StopMontageIfPlaying(AActor* BotActor, UAnimMontage* Montage, float BlendOutTime)
+{
+	if (!IsValid(BotActor) || !Montage)
+	{
+		return;
+	}
+
+	if (UEnemyRigDriverComponent* Rig = BotActor->FindComponentByClass<UEnemyRigDriverComponent>())
+	{
+		Rig->StopDriverMontageIfPlaying(Montage, BlendOutTime);
+		return;
+	}
+
+	if (const ACharacter* Char = Cast<ACharacter>(BotActor))
+	{
+		if (USkeletalMeshComponent* Mesh = Char->GetMesh())
+		{
+			if (UAnimInstance* AnimInst = Mesh->GetAnimInstance())
+			{
+				if (AnimInst->Montage_IsPlaying(Montage))
+				{
+					AnimInst->Montage_Stop(FMath::Max(0.0f, BlendOutTime), Montage);
+				}
+			}
+		}
 	}
 }

@@ -4,11 +4,11 @@
 
 #include "CoreMinimal.h"
 #include "Abilities/GameplayAbility.h"
+#include "EnemyMovesetData.h"
 #include "GameplayTagContainer.h"
 #include "GA_Bot_KamikazeExplode.generated.h"
 
 class UCameraShakeBase;
-class UMaterialInstanceDynamic;
 class USceneComponent;
 class UNiagaraSystem;
 
@@ -52,6 +52,16 @@ public:
 	/** 小于该距离时改走贴脸直扑兜底（cm） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Ground", meta = (ClampMin = "50.0"))
 	float BallisticPointBlankDistCm = 240.0f;
+
+	/** 地面蜘蛛变体：快跳 / 短引信瞬爆前摇与直接起爆距离 (Phase 2 D1-A) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Variants", meta = (ClampMin = "0.05"))
+	float InstantLeapWarningSeconds = 0.16f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Variants", meta = (ClampMin = "0.05"))
+	float InstantProximityWarningSeconds = 0.12f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Variants", meta = (ClampMin = "80.0"))
+	float InstantProximityDirectDetonateDistCm = 275.0f;
 
 	/** 起爆前高亮度红光预警时长（秒，给玩家反应/打断窗口） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Kamikaze|Timing", meta = (ClampMin = "0.05"))
@@ -233,14 +243,6 @@ protected:
 	) override;
 
 private:
-	struct FCachedMIDState
-	{
-		TWeakObjectPtr<UMaterialInstanceDynamic> MID;
-		float OrigStrengthA = 1.0f; // "Emissive Strenght"
-		float OrigStrengthB = 1.0f; // "EmissiveStrength"
-		FLinearColor OrigTint = FLinearColor::White;
-	};
-
 	AActor* ResolveHostileTarget(AActor* Avatar) const;
 	void SetupWarningVisuals(AActor* Avatar);
 	void RestoreWarningVisuals(AActor* Avatar);
@@ -258,7 +260,6 @@ private:
 	UPROPERTY()
 	TWeakObjectPtr<USceneComponent> ScaledVisualComp;
 
-	TArray<FCachedMIDState> CachedMIDs;
 	FVector CachedMeshRelScale = FVector::OneVector;
 
 	FTimerHandle WarningVisualTimerHandle;
@@ -275,6 +276,7 @@ private:
 	float ActiveMaxAttackSeconds = 0.90f;
 	float DiveStartDistCm = 1200.0f;
 	float DiveBeepAccumSec = 0.0f;
+	ESpiderKamikazeVariant ActiveSpiderVariant = ESpiderKamikazeVariant::Standard;
 	bool bHasDetonated = false;
 	bool bFinalDetonationExecuted = false;
 };

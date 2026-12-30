@@ -1,14 +1,32 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "EnemyCombatDirector.h"
+#include "AbilitySystemBlueprintLibrary.h"
+#include "AbilitySystemComponent.h"
+#include "BotTacticalProfile.h"
+#include "CombatEventBusSubsystem.h"
 #include "DoomBaseCharacter.h"
-#include "GASAudioSubsystem.h"
+#include "DroneFlightComponent.h"
+#include "FPSAnimFunctionLibrary.h"
+#include "GASCoreAssetSettings.h"
+#include "NiagaraFunctionLibrary.h"
+#include "NiagaraSystem.h"
+#include "SpiderSwarmMovementComponent.h"
+#include "VisualLogger/VisualLogger.h"
 #include "Kismet/GameplayStatics.h"
 #include "Camera/PlayerCameraManager.h"
 #include "GameFramework/PlayerController.h"
 #include "CollisionQueryParams.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "Subsystem/AeonixSubsystem.h"
+#include "Interface/AeonixNavVolumeInterface.h"
+#include "Util/AeonixMediator.h"
+#include "Data/AeonixLink.h"
+#include "Data/AeonixData.h"
+#include "Misc/ScopeRWLock.h"
+
+DEFINE_LOG_CATEGORY(LogGASAI);
 
 // ----------------------------------------------------------------------------
 // UEnemyCombatSettings 默认构造与分类
@@ -40,24 +58,54 @@ void UEnemyCombatDirector::Initialize(FSubsystemCollectionBase& Collection)
 		BarkGlobalCooldownSeconds = Settings->BarkGlobalCooldownSeconds;
 		TacticalSpotReservationRadiusCm = Settings->TacticalSpotReservationRadiusCm;
 		TacticalSpotReservationDurationSec = Settings->TacticalSpotReservationDurationSec;
+		FlushGrenadeGlobalCooldownSec = Settings->FlushGrenadeGlobalCooldownSec;
+		SquadNoLOSGrenadeThresholdSec = Settings->SquadNoLOSGrenadeThresholdSec;
+		MaxSummonedDronesPerMother = Settings->MaxSummonedDronesPerMother;
+		MaxSummonedDronesGlobal = Settings->MaxSummonedDronesGlobal;
+		bSelfDestructSummonedDronesOnMotherDeath = Settings->bSelfDestructSummonedDronesOnMotherDeath;
 	}
 
 	ActiveTokens.Empty();
 	EQSLastQueryTimeMap.Empty();
+	BotNoLOSStartTimeMap.Empty();
 	ActiveDroneSlots.Empty();
 	ActiveTacticalReservations.Empty();
 	SpottedNotifiedBots.Empty();
+	BotLastLOSTimeMap.Empty();
+	BotCombatEnterTimeMap.Empty();
+	AssignedSquadRoles.Empty();
+	CurrentAnchorBot.Reset();
+	LastSeenTargetActor.Reset();
+	LastKnownPlayerPos = FVector::ZeroVector;
+	LastKnownPlayerForward = FVector::ForwardVector;
+	LastPlayerSightingTimeSec = -100.0;
+	SquadNoLOSStartTimeSec = -1.0;
+	LastRoleRefreshTimeSec = -10.0;
+	LastLKPVLogTimeSec = -10.0;
+	LastFlushGrenadeTimeSec = -100.0;
+	PendingGrenadeClaimTimeSec = -100.0;
+	LastGrenadeThrower.Reset();
+	SummonedDrones.Empty();
 	LastSwarmLeapGrantTime = -10.0;
 	LastGlobalBarkTimeSec = -10.0;
+	LastDroneFlushFrame = 0;
 }
 
 void UEnemyCombatDirector::Deinitialize()
 {
 	ActiveTokens.Empty();
 	EQSLastQueryTimeMap.Empty();
+	BotNoLOSStartTimeMap.Empty();
 	ActiveDroneSlots.Empty();
 	ActiveTacticalReservations.Empty();
 	SpottedNotifiedBots.Empty();
+	BotLastLOSTimeMap.Empty();
+	BotCombatEnterTimeMap.Empty();
+	AssignedSquadRoles.Empty();
+	CurrentAnchorBot.Reset();
+	LastSeenTargetActor.Reset();
+	LastGrenadeThrower.Reset();
+	SummonedDrones.Empty();
 	Super::Deinitialize();
 }
 
@@ -332,13 +380,23 @@ void UEnemyCombatDirector::ReleaseAttackToken(AActor* EnemyActor)
 // ----------------------------------------------------------------------------
 bool UEnemyCombatDirector::HasAttackToken(AActor* EnemyActor) const
 {
-	if (!EnemyActor)
+	UWorld* World = GetWorld();
+	if (!EnemyActor || !World)
 	{
 		return false;
 	}
 
+	const float CurrentTime = World->GetTimeSeconds();
 	for (const FEnemyTokenRecord& Record : ActiveTokens)
 	{
+		if (!Record.EnemyActor.IsValid())
+		{
+			continue;
+		}
+		if (bEnableTokenTimeout && TokenTimeoutDuration > 0.0f && (CurrentTime - Record.AcquireTimeSeconds > TokenTimeoutDuration))
+		{
+			continue;
+		}
 		if (Record.EnemyActor.Get() == EnemyActor)
 		{
 			return true;
@@ -364,6 +422,14 @@ bool UEnemyCombatDirector::CanRequestAttackToken(AActor* EnemyActor, EEnemyToken
 	}
 
 	const float CurrentTime = World->GetTimeSeconds();
+	const double CurrentTimeD = World->GetTimeSeconds();
+	if (TokenType == EEnemyTokenType::SwarmLeap && SwarmLeapStaggerSeconds > 0.0f)
+	{
+		if ((CurrentTimeD - LastSwarmLeapGrantTime) < static_cast<double>(SwarmLeapStaggerSeconds))
+		{
+			return false;
+		}
+	}
 	int32 LiveCount = 0;
 
 	// 1. 统计当前未失效且未超时的同类型令牌数，并检查自身是否已持有
@@ -457,6 +523,82 @@ bool UEnemyCombatDirector::TryConsumeEQSCooldown(AActor* BotActor, float Cooldow
 	return true;
 }
 
+void UEnemyCombatDirector::RefundEQSCooldown(AActor* BotActor)
+{
+	if (!BotActor)
+	{
+		return;
+	}
+	EQSLastQueryTimeMap.Remove(TWeakObjectPtr<AActor>(BotActor));
+}
+
+float UEnemyCombatDirector::UpdateAndGetBotNoLOSDuration(AActor* BotActor, bool bHasLOS, float CurrentWorldTime)
+{
+	if (!IsValid(BotActor))
+	{
+		return 0.0f;
+	}
+
+	const TWeakObjectPtr<AActor> Key(BotActor);
+	if (bHasLOS)
+	{
+		BotNoLOSStartTimeMap.Remove(Key);
+		return 0.0f;
+	}
+
+	if (const float* StartTime = BotNoLOSStartTimeMap.Find(Key))
+	{
+		return FMath::Max(0.0f, CurrentWorldTime - *StartTime);
+	}
+
+	BotNoLOSStartTimeMap.Add(Key, CurrentWorldTime);
+	return 0.0f;
+}
+
+float UEnemyCombatDirector::GetBotNoLOSDuration(const AActor* BotActor) const
+{
+	UWorld* World = GetWorld();
+	if (!BotActor || !World)
+	{
+		return 0.0f;
+	}
+	if (const float* StartTime = BotNoLOSStartTimeMap.Find(TWeakObjectPtr<AActor>(const_cast<AActor*>(BotActor))))
+	{
+		return FMath::Max(0.0f, World->GetTimeSeconds() - *StartTime);
+	}
+	return 0.0f;
+}
+
+FString UEnemyCombatDirector::GetDetailedDebugString() const
+{
+	FString Out = GetActiveTokenDebugString();
+	TArray<FString> Holders;
+	for (const FEnemyTokenRecord& Rec : ActiveTokens)
+	{
+		if (Rec.EnemyActor.IsValid())
+		{
+			Holders.Add(FString::Printf(TEXT("%s(%s)"), *Rec.EnemyActor->GetActorNameOrLabel(), *UEnum::GetValueAsString(Rec.TokenType)));
+		}
+	}
+	Out += FString::Printf(TEXT(" | DroneSlots=%d | Reservations=%d | NoLOSTracked=%d"),
+		ActiveDroneSlots.Num(), ActiveTacticalReservations.Num(), BotNoLOSStartTimeMap.Num());
+	bool bValidLKP = false;
+	const FVector LKP = GetLastKnownPlayerPos(bValidLKP);
+	const AActor* Anchor = CurrentAnchorBot.Get();
+	Out += FString::Printf(TEXT(" | SquadNoLOS=%.1fs | LKP=%s | GrenCD=%.1fs | Summoned=%d/%d | Anchor=%s"),
+		GetSquadNoLOSSeconds(),
+		bValidLKP ? *LKP.ToCompactString() : TEXT("None"),
+		GetFlushGrenadeCooldownRemaining(),
+		GetActiveSummonedDroneCount(nullptr),
+		MaxSummonedDronesGlobal,
+		Anchor ? *Anchor->GetActorNameOrLabel() : TEXT("None"));
+	if (Holders.Num() > 0)
+	{
+		Out += TEXT(" | Holders=[") + FString::Join(Holders, TEXT(", ")) + TEXT("]");
+	}
+	return Out;
+}
+
 // ----------------------------------------------------------------------------
 // 调试信息输出 (GetActiveTokenDebugString)
 // ----------------------------------------------------------------------------
@@ -509,6 +651,314 @@ void UEnemyCombatDirector::ReleaseDroneOverheadSlot(AActor* DroneActor)
 			ActiveDroneSlots.RemoveAt(i);
 		}
 	}
+}
+
+bool UEnemyCombatDirector::RequestDroneFlushOrOverheadSlot(
+	AActor* DroneActor,
+	AActor* TargetActor,
+	EDroneHarasserStyle Style,
+	bool bAntiCoverFlush,
+	float MinRadius,
+	float MaxRadius,
+	float MinHeightAboveTarget,
+	float MaxHeightAboveTarget,
+	FVector& OutSlotWorldLocation,
+	bool& bOutDeferredByFrameBudget)
+{
+	OutSlotWorldLocation = FVector::ZeroVector;
+	bOutDeferredByFrameBudget = false;
+
+	UWorld* World = GetWorld();
+	if (!DroneActor || !IsValid(TargetActor) || !World)
+	{
+		return false;
+	}
+
+	// 帧预算门控：反掩体抢位每帧最多允许 1 只无人机重采样，其余顺延至下一帧
+	if (bAntiCoverFlush)
+	{
+		if (LastDroneFlushFrame == GFrameCounter)
+		{
+			bOutDeferredByFrameBudget = true;
+			return false;
+		}
+		LastDroneFlushFrame = GFrameCounter;
+	}
+
+	const float NowSec = World->GetTimeSeconds();
+	int32 PrevSector = INDEX_NONE;
+	for (int32 i = ActiveDroneSlots.Num() - 1; i >= 0; --i)
+	{
+		const FDroneOverheadSlotRecord& Rec = ActiveDroneSlots[i];
+		if (!Rec.DroneActor.IsValid() || (NowSec - Rec.AssignTimeSec) > 12.0f)
+		{
+			ActiveDroneSlots.RemoveAt(i);
+			continue;
+		}
+		if (Rec.DroneActor.Get() == DroneActor)
+		{
+			PrevSector = Rec.SectorIndex;
+		}
+	}
+
+	FVector ViewForward2D = TargetActor->GetActorForwardVector().GetSafeNormal2D();
+	if (const APlayerCameraManager* CamMgr = UGameplayStatics::GetPlayerCameraManager(World, 0))
+	{
+		const FVector CamFwd = CamMgr->GetCameraRotation().Vector().GetSafeNormal2D();
+		if (!CamFwd.IsNearlyZero())
+		{
+			ViewForward2D = CamFwd;
+		}
+	}
+	if (ViewForward2D.IsNearlyZero())
+	{
+		ViewForward2D = FVector::ForwardVector;
+	}
+	const float BaseYawRad = FMath::Atan2(ViewForward2D.Y, ViewForward2D.X);
+	const FVector TargetLoc = TargetActor->GetActorLocation();
+	const FVector TargetChest = TargetLoc + FVector(0.0f, 0.0f, 50.0f);
+
+	const float SafeMinR = FMath::Max(220.0f, FMath::Min(MinRadius, MaxRadius));
+	const float SafeMaxR = FMath::Max(SafeMinR, MaxRadius);
+	const float SafeMinH = FMath::Min(MinHeightAboveTarget, MaxHeightAboveTarget);
+	const float SafeMaxH = FMath::Max(SafeMinH, MaxHeightAboveTarget);
+
+	float NormalMinR = SafeMinR;
+	float NormalMaxR = SafeMaxR;
+	float NormalMinH = SafeMinH;
+	float NormalMaxH = SafeMaxH;
+	if (Style == EDroneHarasserStyle::Rusher)
+	{
+		NormalMinR = 480.0f;
+		NormalMaxR = 880.0f;
+		NormalMinH = 260.0f;
+		NormalMaxH = 520.0f;
+	}
+	else if (Style == EDroneHarasserStyle::Kiter)
+	{
+		NormalMinR = 1050.0f;
+		NormalMaxR = 1650.0f;
+		NormalMinH = 420.0f;
+		NormalMaxH = 760.0f;
+	}
+
+	constexpr int32 NumSectors = 8;
+	constexpr float SectorStepRad = (2.0f * PI) / static_cast<float>(NumSectors);
+
+	struct FSlotCandidate
+	{
+		FVector Pos = FVector::ZeroVector;
+		int32 Sector = 0;
+		float Score = 0.0f;
+		bool bOverhead = false;
+	};
+
+	TArray<FSlotCandidate> Candidates;
+	Candidates.Reserve(NumSectors * 2);
+
+	const float MinHighRad = FMath::DegreesToRadians(50.0f);
+	const float MaxHighRad = FMath::DegreesToRadians(75.0f);
+
+	for (int32 Sector = 0; Sector < NumSectors; ++Sector)
+	{
+		const float AngleRad = BaseYawRad + Sector * SectorStepRad;
+		const FVector Dir2D(FMath::Cos(AngleRad), FMath::Sin(AngleRad), 0.0f);
+		const float ViewDot = FVector::DotProduct(ViewForward2D, Dir2D);
+
+		float SectorPenalty = 0.0f;
+		for (const FDroneOverheadSlotRecord& Rec : ActiveDroneSlots)
+		{
+			if (Rec.DroneActor.Get() == DroneActor)
+			{
+				continue;
+			}
+			const int32 DeltaSector = FMath::Min(FMath::Abs(Rec.SectorIndex - Sector), NumSectors - FMath::Abs(Rec.SectorIndex - Sector));
+			if (DeltaSector == 0)
+			{
+				SectorPenalty -= 4.0f;
+			}
+			else if (DeltaSector == 1)
+			{
+				SectorPenalty -= 1.5f;
+			}
+		}
+		if (PrevSector == Sector)
+		{
+			SectorPenalty -= 0.6f;
+		}
+
+		// 环 1：常规水平环（按 Rusher / Kiter / Balanced 塑形）
+		{
+			const float CandR = FMath::FRandRange(NormalMinR, NormalMaxR);
+			const float CandH = FMath::FRandRange(NormalMinH, NormalMaxH);
+			FSlotCandidate C;
+			C.Pos = TargetLoc + Dir2D * CandR + FVector(0.0f, 0.0f, CandH);
+			C.Sector = Sector;
+			C.bOverhead = false;
+			C.Score = SectorPenalty + FMath::FRandRange(-0.25f, 0.25f);
+			if (Style == EDroneHarasserStyle::Rusher && ViewDot >= 0.0f)
+			{
+				C.Score += 1.1f;
+			}
+			else if (Style == EDroneHarasserStyle::Kiter && FMath::Abs(ViewDot) <= 0.65f)
+			{
+				C.Score += 1.1f;
+			}
+			else if (ViewDot >= -0.2f)
+			{
+				C.Score += 0.8f;
+			}
+			Candidates.Add(C);
+		}
+
+		// 环 2：50°–75° 高顶角反掩体环
+		{
+			const float HighMinR = (Style == EDroneHarasserStyle::Rusher) ? 240.0f : 280.0f;
+			const float HighMaxR = (Style == EDroneHarasserStyle::Rusher) ? 420.0f : 520.0f;
+			const float CandR = FMath::FRandRange(HighMinR, HighMaxR);
+			const float ElevRad = FMath::FRandRange(MinHighRad, MaxHighRad);
+			const float CandH = FMath::Clamp(CandR * FMath::Tan(ElevRad), 550.0f, 920.0f);
+			FSlotCandidate C;
+			C.Pos = TargetLoc + Dir2D * CandR + FVector(0.0f, 0.0f, FMath::Min(CandH, 940.0f));
+			C.Sector = Sector;
+			C.bOverhead = true;
+			C.Score = SectorPenalty + FMath::FRandRange(-0.25f, 0.25f);
+			if (bAntiCoverFlush)
+			{
+				C.Score += 2.4f;
+			}
+			if (Style == EDroneHarasserStyle::Rusher)
+			{
+				C.Score += 0.4f;
+			}
+			else if (!bAntiCoverFlush && Style == EDroneHarasserStyle::Kiter)
+			{
+				C.Score -= 0.5f;
+			}
+			if (ViewDot >= -0.2f)
+			{
+				C.Score += 0.5f;
+			}
+			Candidates.Add(C);
+		}
+	}
+
+	// 第 1 步：零射线内存预筛（优先 Aeonix SVO 体素查询，无 Volume 时回退轻量球体 Overlap）
+	TArray<FSlotCandidate> Surviving;
+	Surviving.Reserve(Candidates.Num());
+
+	UAeonixSubsystem* AeonixSub = World->GetSubsystem<UAeonixSubsystem>();
+	const IAeonixNavVolumeInterface* Volume = AeonixSub ? AeonixSub->GetVolumeForPosition(TargetLoc) : nullptr;
+	if (Volume && Volume->IsReadyForNavigation())
+	{
+		FReadScopeLock OctreeLock(Volume->GetOctreeDataLock());
+		const FAeonixData& NavData = Volume->GetNavData();
+		const FVector NavTargetChest = Volume->WorldToNav(TargetChest);
+
+		for (FSlotCandidate& Cand : Candidates)
+		{
+			const FVector NavPos = Volume->WorldToNav(Cand.Pos);
+			AeonixLink Link;
+			if (!AeonixMediator::GetLinkFromPosition(NavPos, *Volume, Link))
+			{
+				continue;
+			}
+			if (NavData.HasLineOfSight(NavPos, NavTargetChest))
+			{
+				Cand.Score += 2.5f;
+			}
+			Surviving.Add(Cand);
+		}
+	}
+	else
+	{
+		FCollisionQueryParams OverlapParams(SCENE_QUERY_STAT(DroneSlotPreCull), false, DroneActor);
+		OverlapParams.AddIgnoredActor(TargetActor);
+		const FCollisionShape ProbeSphere = FCollisionShape::MakeSphere(55.0f);
+		for (FSlotCandidate& Cand : Candidates)
+		{
+			if (!World->OverlapBlockingTestByChannel(Cand.Pos, FQuat::Identity, ECC_WorldStatic, ProbeSphere, OverlapParams))
+			{
+				Surviving.Add(Cand);
+			}
+		}
+	}
+
+	if (Surviving.Num() == 0)
+	{
+		return false;
+	}
+
+	Surviving.Sort([](const FSlotCandidate& A, const FSlotCandidate& B)
+	{
+		return A.Score > B.Score;
+	});
+
+	// 第 2 步：仅对 Top-4~5 候选执行天花板净空 + ECC_Visibility LOS 射线，命中首个直视点立刻 Early-Out
+	const int32 MaxChecks = FMath::Min(Surviving.Num(), bAntiCoverFlush ? 5 : 4);
+	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(DroneFlushSlotLOS), false, DroneActor);
+	TraceParams.AddIgnoredActor(TargetActor);
+
+	bool bFound = false;
+	int32 BestSector = Surviving[0].Sector;
+	FVector BestPos = Surviving[0].Pos;
+
+	for (int32 i = 0; i < MaxChecks; ++i)
+	{
+		FVector TestPos = Surviving[i].Pos;
+		FHitResult CeilHit;
+		if (World->LineTraceSingleByChannel(CeilHit, TestPos, TestPos + FVector(0.0f, 0.0f, 105.0f), ECC_WorldStatic, TraceParams))
+		{
+			TestPos.Z = CeilHit.ImpactPoint.Z - 95.0f;
+			if (TestPos.Z < TargetLoc.Z + 170.0f)
+			{
+				continue;
+			}
+		}
+
+		FHitResult LosHit;
+		const bool bBlocked = World->LineTraceSingleByChannel(LosHit, TestPos, TargetChest, ECC_Visibility, TraceParams);
+		if (!bBlocked || LosHit.GetActor() == TargetActor)
+		{
+			BestPos = TestPos;
+			BestSector = Surviving[i].Sector;
+			bFound = true;
+			break;
+		}
+	}
+
+	if (!bFound)
+	{
+		// 全部 Top-N 仍无直视时，回退至最高分候选（做一次水平防穿墙回退 Trace），确保继续绕掩体飞行
+		FHitResult WallHit;
+		if (World->LineTraceSingleByChannel(WallHit, TargetChest, BestPos, ECC_WorldStatic, TraceParams))
+		{
+			BestPos = WallHit.ImpactPoint - (BestPos - TargetChest).GetSafeNormal() * 140.0f;
+		}
+	}
+
+	bool bUpdated = false;
+	for (FDroneOverheadSlotRecord& Rec : ActiveDroneSlots)
+	{
+		if (Rec.DroneActor.Get() == DroneActor)
+		{
+			Rec.SectorIndex = BestSector;
+			Rec.AssignTimeSec = NowSec;
+			bUpdated = true;
+			break;
+		}
+	}
+	if (!bUpdated)
+	{
+		FDroneOverheadSlotRecord NewRec;
+		NewRec.DroneActor = DroneActor;
+		NewRec.SectorIndex = BestSector;
+		NewRec.AssignTimeSec = NowSec;
+		ActiveDroneSlots.Add(NewRec);
+	}
+
+	OutSlotWorldLocation = BestPos;
+	return true;
 }
 
 bool UEnemyCombatDirector::RequestDroneOverheadSlot(
@@ -828,19 +1278,11 @@ bool UEnemyCombatDirector::TryTriggerSquadBark(AActor* SpeakerActor, EGASFeedbac
 		}
 	}
 
-	UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>();
-	if (!AudioSub)
+	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 	{
-		return false;
+		EventBus->BroadcastCombatBark(SpeakerActor, BarkEvent, VolumeScale);
 	}
-
-	AudioSub->PlayGameplaySFX(
-		BarkEvent,
-		SpeakerActor->GetActorLocation() + FVector(0.0f, 0.0f, 75.0f),
-		SpeakerActor,
-		VolumeScale,
-		FMath::FRandRange(0.95f, 1.05f)
-	);
+	UE_VLOG(SpeakerActor, LogGASAI, Log, TEXT("SquadBark: %s (vol=%.2f)"), *UEnum::GetValueAsString(BarkEvent), VolumeScale);
 	LastGlobalBarkTimeSec = NowSec;
 	return true;
 }
@@ -851,6 +1293,8 @@ void UEnemyCombatDirector::NotifyTargetSpotted(AActor* BotActor)
 	{
 		return;
 	}
+
+	MarkBotEnteredCombat(BotActor);
 
 	const TWeakObjectPtr<AActor> Key(BotActor);
 	if (SpottedNotifiedBots.Contains(Key))
@@ -872,12 +1316,90 @@ void UEnemyCombatDirector::NotifyAllyDied(AActor* DeadBotActor)
 	ReleaseAttackToken(DeadBotActor);
 	ReleaseDroneOverheadSlot(DeadBotActor);
 	ReleaseTacticalSpot(DeadBotActor);
+	EQSLastQueryTimeMap.Remove(TWeakObjectPtr<AActor>(DeadBotActor));
+	BotNoLOSStartTimeMap.Remove(TWeakObjectPtr<AActor>(DeadBotActor));
 	SpottedNotifiedBots.Remove(TWeakObjectPtr<AActor>(DeadBotActor));
+	BotLastLOSTimeMap.Remove(TWeakObjectPtr<AActor>(DeadBotActor));
+	BotCombatEnterTimeMap.Remove(TWeakObjectPtr<AActor>(DeadBotActor));
+	AssignedSquadRoles.Remove(TWeakObjectPtr<AActor>(DeadBotActor));
+	if (CurrentAnchorBot.Get() == DeadBotActor)
+	{
+		CurrentAnchorBot.Reset();
+	}
+	LastRoleRefreshTimeSec = -10.0;
+
+	// D5-A: 若死去的是召唤无人机，仅移除记录；若死去的是母体，按配置决定是保留独立作战（默认 false）还是同步自爆
+	TArray<TWeakObjectPtr<AActor>> DronesToSelfDestruct;
+	for (int32 i = SummonedDrones.Num() - 1; i >= 0; --i)
+	{
+		FSummonedDroneRecord& Rec = SummonedDrones[i];
+		if (!Rec.DroneActor.IsValid() || Rec.DroneActor.Get() == DeadBotActor)
+		{
+			SummonedDrones.RemoveAt(i);
+			continue;
+		}
+		if (Rec.MotherActor.Get() == DeadBotActor)
+		{
+			if (bSelfDestructSummonedDronesOnMotherDeath)
+			{
+				DronesToSelfDestruct.Add(Rec.DroneActor);
+				SummonedDrones.RemoveAt(i);
+			}
+			else
+			{
+				Rec.MotherActor.Reset();
+				if (AActor* OrphanDrone = Rec.DroneActor.Get())
+				{
+					UE_VLOG(OrphanDrone, LogGASAI, Log, TEXT("Mother %s died -> SummonedDrone detached & stays active"), *DeadBotActor->GetActorNameOrLabel());
+				}
+			}
+		}
+	}
 
 	UWorld* World = GetWorld();
 	if (!World)
 	{
 		return;
+	}
+
+	UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>();
+	UNiagaraSystem* AirExplodeVFX = nullptr;
+	if (DronesToSelfDestruct.Num() > 0)
+	{
+		if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+		{
+			AirExplodeVFX = CoreAssets->DefaultKamikazeExplodeAirVFX.LoadSynchronous();
+		}
+	}
+
+	for (const TWeakObjectPtr<AActor>& WeakDrone : DronesToSelfDestruct)
+	{
+		AActor* Drone = WeakDrone.Get();
+		if (!IsValid(Drone))
+		{
+			continue;
+		}
+		if (ADoomBaseCharacter* DoomDrone = Cast<ADoomBaseCharacter>(Drone))
+		{
+			if (DoomDrone->bIsDead)
+			{
+				continue;
+			}
+			DoomDrone->LootDrops.Empty();
+			DoomDrone->bIsSummonedMinion = true;
+		}
+
+		const FVector DroneLoc = Drone->GetActorLocation();
+		if (AirExplodeVFX)
+		{
+			UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, AirExplodeVFX, DroneLoc, FRotator::ZeroRotator, FVector(0.85f), true, true, ENCPoolMethod::AutoRelease);
+		}
+		if (EventBus)
+		{
+			EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::DroneDeathExplode, DroneLoc, Drone, 1.0f, FMath::FRandRange(0.95f, 1.08f));
+		}
+		UE_VLOG(Drone, LogGASAI, Log, TEXT("Mother %s died -> SummonedDrone self-destructed (Killer=Self)"), *DeadBotActor->GetActorNameOrLabel());
+		UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(Drone, 99999.0f, Drone);
 	}
 
 	const FVector DeadLoc = DeadBotActor->GetActorLocation();
@@ -903,4 +1425,437 @@ void UEnemyCombatDirector::NotifyAllyDied(AActor* DeadBotActor)
 	{
 		TryTriggerSquadBark(NearestAlly, EGASFeedbackEvent::BotBark_AllyDown, 1.15f);
 	}
+}
+
+// ============================================================================
+// Phase 3: F.E.A.R. 式小队 LKP、角色分工、手雷协调 (D4-A) 与召唤管控 (D5-A)
+// ============================================================================
+
+void UEnemyCombatDirector::MarkBotEnteredCombat(AActor* BotActor)
+{
+	UWorld* World = GetWorld();
+	if (!World || !IsValid(BotActor))
+	{
+		return;
+	}
+	const TWeakObjectPtr<AActor> Key(BotActor);
+	if (!BotCombatEnterTimeMap.Contains(Key))
+	{
+		BotCombatEnterTimeMap.Add(Key, World->GetTimeSeconds());
+	}
+}
+
+float UEnemyCombatDirector::GetBotCombatElapsedSeconds(const AActor* BotActor) const
+{
+	UWorld* World = GetWorld();
+	if (!World || !BotActor)
+	{
+		return 0.0f;
+	}
+	if (const float* EnterTime = BotCombatEnterTimeMap.Find(TWeakObjectPtr<AActor>(const_cast<AActor*>(BotActor))))
+	{
+		return FMath::Max(0.0f, World->GetTimeSeconds() - *EnterTime);
+	}
+	return 0.0f;
+}
+
+void UEnemyCombatDirector::ReportTargetSighting(AActor* BotActor, AActor* TargetActor, bool bHasLOS)
+{
+	UWorld* World = GetWorld();
+	if (!World || !IsValid(BotActor))
+	{
+		return;
+	}
+
+	const double NowSec = World->GetTimeSeconds();
+	const TWeakObjectPtr<AActor> Key(BotActor);
+	MarkBotEnteredCombat(BotActor);
+
+	if (bHasLOS && IsValid(TargetActor))
+	{
+		BotLastLOSTimeMap.Add(Key, static_cast<float>(NowSec));
+		LastKnownPlayerPos = TargetActor->GetActorLocation();
+		const FVector Fwd2D = TargetActor->GetActorForwardVector().GetSafeNormal2D();
+		if (!Fwd2D.IsNearlyZero())
+		{
+			LastKnownPlayerForward = Fwd2D;
+		}
+		LastPlayerSightingTimeSec = NowSec;
+		LastSeenTargetActor = TargetActor;
+		SquadNoLOSStartTimeSec = -1.0;
+
+		if ((NowSec - LastLKPVLogTimeSec) >= 0.45)
+		{
+			LastLKPVLogTimeSec = NowSec;
+			UE_VLOG_LOCATION(BotActor, LogGASAI, Verbose, LastKnownPlayerPos, 24.0f, FColor::Yellow, TEXT("Squad LKP"));
+		}
+		return;
+	}
+
+	// 检查是否仍有任意存活队友最近 0.45s 内拥有视线
+	bool bAnyAllyHasLOS = false;
+	for (auto It = BotLastLOSTimeMap.CreateIterator(); It; ++It)
+	{
+		AActor* Ally = It.Key().Get();
+		if (!IsValid(Ally))
+		{
+			It.RemoveCurrent();
+			continue;
+		}
+		if (const ADoomBaseCharacter* DoomAlly = Cast<ADoomBaseCharacter>(Ally); DoomAlly && DoomAlly->bIsDead)
+		{
+			It.RemoveCurrent();
+			continue;
+		}
+		if ((NowSec - static_cast<double>(It.Value())) <= 0.45)
+		{
+			bAnyAllyHasLOS = true;
+		}
+	}
+
+	if (!bAnyAllyHasLOS && LastPlayerSightingTimeSec > 0.0 && (NowSec - LastPlayerSightingTimeSec) < 20.0)
+	{
+		if (SquadNoLOSStartTimeSec < 0.0)
+		{
+			SquadNoLOSStartTimeSec = NowSec;
+		}
+	}
+}
+
+FVector UEnemyCombatDirector::GetLastKnownPlayerPos(bool& bOutHasValidLKP) const
+{
+	UWorld* World = GetWorld();
+	bOutHasValidLKP = World && LastPlayerSightingTimeSec > 0.0 && ((World->GetTimeSeconds() - LastPlayerSightingTimeSec) < 20.0);
+	return bOutHasValidLKP ? LastKnownPlayerPos : FVector::ZeroVector;
+}
+
+float UEnemyCombatDirector::GetSquadNoLOSSeconds() const
+{
+	UWorld* World = GetWorld();
+	if (!World || SquadNoLOSStartTimeSec < 0.0)
+	{
+		return 0.0f;
+	}
+	return FMath::Max(0.0f, static_cast<float>(World->GetTimeSeconds() - SquadNoLOSStartTimeSec));
+}
+
+AActor* UEnemyCombatDirector::GetCurrentAnchorBot() const
+{
+	if (AActor* Anchor = CurrentAnchorBot.Get())
+	{
+		if (const ADoomBaseCharacter* DoomAnchor = Cast<ADoomBaseCharacter>(Anchor); !DoomAnchor || !DoomAnchor->bIsDead)
+		{
+			return Anchor;
+		}
+	}
+	return nullptr;
+}
+
+void UEnemyCombatDirector::RefreshSquadRolesIfNeeded()
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	const double NowSec = World->GetTimeSeconds();
+	if ((NowSec - LastRoleRefreshTimeSec) < 0.65 && LastRoleRefreshTimeSec > 0.0)
+	{
+		return;
+	}
+	LastRoleRefreshTimeSec = NowSec;
+
+	TMap<TWeakObjectPtr<AActor>, EBotSquadRole> PrevRoles = AssignedSquadRoles;
+	AssignedSquadRoles.Empty();
+	CurrentAnchorBot.Reset();
+
+	struct FAnchorCandidate
+	{
+		AActor* Actor = nullptr;
+		float Score = -FLT_MAX;
+		float FlankTendency = 0.5f;
+	};
+	TArray<FAnchorCandidate> Pool;
+
+	static const FGameplayTag DeployedTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Stance.Deployed"), false);
+	bool bHasValidLKP = false;
+	const FVector LKP = GetLastKnownPlayerPos(bHasValidLKP);
+
+	for (TActorIterator<ADoomBaseCharacter> It(World); It; ++It)
+	{
+		ADoomBaseCharacter* Bot = *It;
+		if (!Bot || Bot->bIsDead || Bot->IsPlayerControlled())
+		{
+			continue;
+		}
+
+		if (Bot->FindComponentByClass<UDroneFlightComponent>() != nullptr)
+		{
+			AssignedSquadRoles.Add(Bot, Bot->TacticalProfile ? Bot->TacticalProfile->PreferredRole : EBotSquadRole::Flanker);
+			continue;
+		}
+		if (Bot->FindComponentByClass<USpiderSwarmMovementComponent>() != nullptr)
+		{
+			AssignedSquadRoles.Add(Bot, EBotSquadRole::Rusher);
+			continue;
+		}
+
+		const UBotTacticalProfile* Profile = Bot->GetTacticalProfile();
+		if (Profile)
+		{
+			if (Profile->bIsKitingSniper || Profile->PreferredRole == EBotSquadRole::Sniper)
+			{
+				AssignedSquadRoles.Add(Bot, EBotSquadRole::Sniper);
+				continue;
+			}
+			if (Profile->PreferredRole == EBotSquadRole::Rusher)
+			{
+				AssignedSquadRoles.Add(Bot, EBotSquadRole::Rusher);
+				continue;
+			}
+		}
+
+		const float DeployTend = Profile ? Profile->DeployTendency : 0.3f;
+		const float FlankTend = Profile ? Profile->FlankTendency : 0.5f;
+		bool bDeployed = false;
+		if (const UAbilitySystemComponent* ASC = Bot->GetAbilitySystemComponent())
+		{
+			bDeployed = DeployedTag.IsValid() && ASC->HasMatchingGameplayTag(DeployedTag);
+		}
+		bool bRecentLOS = false;
+		if (const float* LastLOS = BotLastLOSTimeMap.Find(TWeakObjectPtr<AActor>(Bot)))
+		{
+			bRecentLOS = (NowSec - static_cast<double>(*LastLOS)) <= 0.65;
+		}
+		const float DistToLKP = bHasValidLKP ? FVector::Dist2D(Bot->GetActorLocation(), LKP) : 1200.0f;
+
+		FAnchorCandidate Cand;
+		Cand.Actor = Bot;
+		Cand.FlankTendency = FlankTend;
+		Cand.Score = DeployTend * 40.0f
+			+ (bDeployed ? 35.0f : 0.0f)
+			+ (bRecentLOS ? 25.0f : 0.0f)
+			+ (Profile && Profile->PreferredRole == EBotSquadRole::Anchor ? 20.0f : 0.0f)
+			- DistToLKP * 0.005f;
+		Pool.Add(Cand);
+	}
+
+	if (Pool.Num() > 0)
+	{
+		Pool.Sort([](const FAnchorCandidate& A, const FAnchorCandidate& B)
+		{
+			return A.Score > B.Score;
+		});
+
+		AActor* AnchorActor = Pool[0].Actor;
+		CurrentAnchorBot = AnchorActor;
+		AssignedSquadRoles.Add(AnchorActor, EBotSquadRole::Anchor);
+
+		UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>();
+		static const FGameplayTag RoleAssignedTag = FGameplayTag::RequestGameplayTag(FName("Event.Bot.Tactical.RoleAssigned"), false);
+
+		for (int32 i = 1; i < Pool.Num(); ++i)
+		{
+			AActor* Bot = Pool[i].Actor;
+			const EBotSquadRole NewRole = (Pool[i].FlankTendency >= 0.35f) ? EBotSquadRole::Flanker : EBotSquadRole::Skirmisher;
+			AssignedSquadRoles.Add(Bot, NewRole);
+
+			const EBotSquadRole* OldRole = PrevRoles.Find(TWeakObjectPtr<AActor>(Bot));
+			if (NewRole == EBotSquadRole::Flanker && (!OldRole || *OldRole != EBotSquadRole::Flanker))
+			{
+				UE_VLOG(Bot, LogGASAI, Log, TEXT("SquadRole -> Flanker (Anchor=%s)"), *AnchorActor->GetActorNameOrLabel());
+				if (EventBus && RoleAssignedTag.IsValid())
+				{
+					EventBus->BroadcastBotTacticalEvent(Bot, RoleAssignedTag, Bot->GetActorLocation());
+				}
+			}
+		}
+	}
+}
+
+EBotSquadRole UEnemyCombatDirector::GetOrAssignSquadRole(AActor* BotActor)
+{
+	if (!IsValid(BotActor))
+	{
+		return EBotSquadRole::Auto;
+	}
+	RefreshSquadRolesIfNeeded();
+	return GetAssignedSquadRole(BotActor);
+}
+
+EBotSquadRole UEnemyCombatDirector::GetAssignedSquadRole(const AActor* BotActor) const
+{
+	if (!BotActor)
+	{
+		return EBotSquadRole::Auto;
+	}
+	if (const EBotSquadRole* Found = AssignedSquadRoles.Find(TWeakObjectPtr<AActor>(const_cast<AActor*>(BotActor))))
+	{
+		return *Found;
+	}
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(BotActor))
+	{
+		if (DoomChar->TacticalProfile)
+		{
+			return DoomChar->TacticalProfile->PreferredRole;
+		}
+	}
+	return EBotSquadRole::Auto;
+}
+
+bool UEnemyCombatDirector::CanClaimFlushGrenade(const AActor* BotActor, float RequiredNoLOSSec) const
+{
+	UWorld* World = GetWorld();
+	if (!World || !IsValid(BotActor))
+	{
+		return false;
+	}
+
+	bool bValidLKP = false;
+	GetLastKnownPlayerPos(bValidLKP);
+	if (!bValidLKP)
+	{
+		return false;
+	}
+
+	const double NowSec = World->GetTimeSeconds();
+	if ((NowSec - LastPlayerSightingTimeSec) > 12.0)
+	{
+		return false;
+	}
+
+	const float EffThreshold = (RequiredNoLOSSec > 0.0f) ? RequiredNoLOSSec : SquadNoLOSGrenadeThresholdSec;
+	if (GetSquadNoLOSSeconds() < EffThreshold)
+	{
+		return false;
+	}
+
+	if ((NowSec - LastFlushGrenadeTimeSec) < static_cast<double>(FlushGrenadeGlobalCooldownSec))
+	{
+		return false;
+	}
+
+	if ((NowSec - PendingGrenadeClaimTimeSec) <= 1.5 && LastGrenadeThrower.IsValid() && LastGrenadeThrower.Get() != BotActor)
+	{
+		return false;
+	}
+
+	return true;
+}
+
+bool UEnemyCombatDirector::TryClaimFlushGrenade(AActor* BotActor, float GlobalCooldownSec)
+{
+	UWorld* World = GetWorld();
+	if (!World || !IsValid(BotActor))
+	{
+		return false;
+	}
+
+	const double NowSec = World->GetTimeSeconds();
+	const float EffCD = (GlobalCooldownSec > 0.0f) ? GlobalCooldownSec : FlushGrenadeGlobalCooldownSec;
+	if ((NowSec - LastFlushGrenadeTimeSec) < static_cast<double>(EffCD))
+	{
+		return false;
+	}
+
+	LastFlushGrenadeTimeSec = NowSec;
+	PendingGrenadeClaimTimeSec = NowSec;
+	LastGrenadeThrower = BotActor;
+	FlushGrenadeGlobalCooldownSec = EffCD;
+
+	UE_VLOG_SEGMENT(BotActor, LogGASAI, Log, BotActor->GetActorLocation(), LastKnownPlayerPos, FColor::Red, TEXT("Claimed FlushGrenade"));
+	return true;
+}
+
+void UEnemyCombatDirector::RefundFlushGrenadeClaim(AActor* BotActor)
+{
+	if (BotActor && LastGrenadeThrower.Get() == BotActor)
+	{
+		LastFlushGrenadeTimeSec = -100.0;
+		PendingGrenadeClaimTimeSec = -100.0;
+		LastGrenadeThrower.Reset();
+	}
+}
+
+float UEnemyCombatDirector::GetFlushGrenadeCooldownRemaining() const
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return 0.0f;
+	}
+	const double Elapsed = World->GetTimeSeconds() - LastFlushGrenadeTimeSec;
+	return FMath::Max(0.0f, static_cast<float>(static_cast<double>(FlushGrenadeGlobalCooldownSec) - Elapsed));
+}
+
+void UEnemyCombatDirector::CleanStaleSummonedDrones() const
+{
+	for (int32 i = SummonedDrones.Num() - 1; i >= 0; --i)
+	{
+		AActor* Drone = SummonedDrones[i].DroneActor.Get();
+		if (!IsValid(Drone))
+		{
+			SummonedDrones.RemoveAt(i);
+			continue;
+		}
+		if (const ADoomBaseCharacter* DoomDrone = Cast<ADoomBaseCharacter>(Drone); DoomDrone && DoomDrone->bIsDead)
+		{
+			SummonedDrones.RemoveAt(i);
+		}
+	}
+}
+
+bool UEnemyCombatDirector::CanSummonDrone(const AActor* MotherActor, int32 MaxPerMother, int32 MaxGlobal) const
+{
+	if (!IsValid(MotherActor))
+	{
+		return false;
+	}
+	CleanStaleSummonedDrones();
+
+	const int32 EffPerMother = (MaxPerMother > 0) ? MaxPerMother : MaxSummonedDronesPerMother;
+	const int32 EffGlobal = (MaxGlobal > 0) ? MaxGlobal : MaxSummonedDronesGlobal;
+
+	if (SummonedDrones.Num() >= EffGlobal)
+	{
+		return false;
+	}
+	return GetActiveSummonedDroneCount(MotherActor) < EffPerMother;
+}
+
+void UEnemyCombatDirector::RegisterSummonedDrone(AActor* MotherActor, AActor* DroneActor)
+{
+	UWorld* World = GetWorld();
+	if (!World || !IsValid(MotherActor) || !IsValid(DroneActor))
+	{
+		return;
+	}
+	CleanStaleSummonedDrones();
+
+	FSummonedDroneRecord Rec;
+	Rec.MotherActor = MotherActor;
+	Rec.DroneActor = DroneActor;
+	Rec.SpawnTimeSec = World->GetTimeSeconds();
+	SummonedDrones.Add(Rec);
+
+	UE_VLOG_SEGMENT(MotherActor, LogGASAI, Log, MotherActor->GetActorLocation(), DroneActor->GetActorLocation(), FColor::Cyan, TEXT("Registered SummonedDrone"));
+}
+
+int32 UEnemyCombatDirector::GetActiveSummonedDroneCount(const AActor* MotherActor) const
+{
+	CleanStaleSummonedDrones();
+	if (!MotherActor)
+	{
+		return SummonedDrones.Num();
+	}
+	int32 Count = 0;
+	for (const FSummonedDroneRecord& Rec : SummonedDrones)
+	{
+		if (Rec.MotherActor.Get() == MotherActor)
+		{
+			++Count;
+		}
+	}
+	return Count;
 }

@@ -8,6 +8,7 @@
 #include "DoomBaseCharacter.generated.h"
 
 class UAbilitySystemComponent;
+class UBotTacticalProfile;
 class UCameraComponent;
 class UCameraShakeBase;
 class UDoomAttributeSet;
@@ -46,6 +47,72 @@ public:
 	/** 角色是否已经处于死亡状态（用于死怪核心保龄球碰撞连杀与逻辑门锁） */
 	UPROPERTY(VisibleAnywhere, BlueprintReadWrite, Category = "Combat|Grunt")
 	bool bIsDead = false;
+
+	// =========================================================================
+	// Phase 3 战术角色配置与射后缩掩体窗口
+	// =========================================================================
+
+	/** 数据驱动战术角色配置资产（替代硬编码 "DA_Moveset_Turret" / "DA_Moveset_Sniper"） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AI|Tactical")
+	TObjectPtr<UBotTacticalProfile> TacticalProfile = nullptr;
+
+	/** 是否为母体召唤的无人机（D5-A：独立计数、不掉落、不计入波次、母体死自爆） */
+	UPROPERTY(Transient, BlueprintReadWrite, Category = "AI|Tactical")
+	bool bIsSummonedMinion = false;
+
+	UFUNCTION(BlueprintPure, Category = "AI|Tactical")
+	UBotTacticalProfile* GetTacticalProfile() const { return TacticalProfile; }
+
+	UFUNCTION(BlueprintPure, Category = "AI|Tactical")
+	bool IsSummonedMinion() const { return bIsSummonedMinion; }
+
+	/** 开启狙击手射后强制缩掩体窗口（挂载 State.Enemy.PostShotCover 定时松散标签） */
+	UFUNCTION(BlueprintCallable, Category = "AI|Tactical")
+	void StartPostShotCoverWindow(float DurationSeconds);
+
+	/** 立即结束射后缩掩体窗口并移除标签 */
+	UFUNCTION(BlueprintCallable, Category = "AI|Tactical")
+	void ClearPostShotCoverWindow();
+
+	/** 查询当前是否处于射后缩掩体窗口内 */
+	UFUNCTION(BlueprintPure, Category = "AI|Tactical")
+	bool IsInPostShotCoverWindow() const;
+
+	// =========================================================================
+	// 累计躯干伤害打断蓄力（韧性/打断阈值暴露给蓝图按兵种配置）
+	// =========================================================================
+
+	/** 蓄力/受保护招式期间，累计多少非弱点躯干伤害强制触发打断与硬直（<=0 禁用） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Combat|Poise", meta = (ClampMin = "0.0"))
+	float ChargeInterruptDamageThreshold = 45.0f;
+
+	/** 累计打断伤害的滑窗时长（秒）；超过此间隔未再受击则清零累计 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Combat|Poise", meta = (ClampMin = "0.1"))
+	float ChargeInterruptDamageWindowSec = 2.5f;
+
+	/** 可被累计伤害打断的技能标签（留空且 !bChargeInterruptAnyAttackAbility 时默认匹配 Ability.Enemy.Attack.ChargeBeam） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Combat|Poise")
+	FGameplayTagContainer ChargeInterruptAbilityTags;
+
+	/** 是否对任意带有 State.Enemy.Attacking 的进攻招式生效（默认 false：仅对蓄力招式生效） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Combat|Poise")
+	bool bChargeInterruptAnyAttackAbility = false;
+
+	/** 当前是否正在执行可被累计躯干伤害打断的蓄力技能 */
+	UFUNCTION(BlueprintPure, Category = "Combat|Poise")
+	bool IsRunningChargeInterruptibleAbility() const;
+
+	/** 累计非弱点躯干伤害；达到阈值时自动清零并返回 true（供伤害管线派发 Event.Hit.Weakspot 打断蓄力） */
+	UFUNCTION(BlueprintCallable, Category = "Combat|Poise")
+	bool AccumulateChargeInterruptDamage(float DamageAmount, AActor* InstigatorActor = nullptr);
+
+	/** 手动清零蓄力累计打断伤害（硬直/死亡/蓄力结束时调用） */
+	UFUNCTION(BlueprintCallable, Category = "Combat|Poise")
+	void ResetChargeInterruptDamage();
+
+	/** 读取当前蓄力累计打断伤害（供调试与 HUD/GameplayDebugger 观测） */
+	UFUNCTION(BlueprintPure, Category = "Combat|Poise")
+	float GetAccumulatedChargeInterruptDamage() const { return AccumulatedChargeInterruptDamage; }
 
 	/** 获取当前冲刺充能进度百分比（0.0 ~ 1.0），冲刺槽满时返回 1.0 */
 	UFUNCTION(BlueprintPure, Category = "GAS|Dash")
@@ -154,6 +221,10 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "GAS|UI")
 	FOnPlayerDashChangedSignature OnPlayerDashChanged;
 
+	/** 清理玩家软重生时的瞬态镜头/受击倾斜/FOV定时器/重力与弹道参数 */
+	UFUNCTION(BlueprintCallable, Category = "GAS|Combat")
+	void ResetTransientPlayerFeedback();
+
 	/** 主动向 HUD 广播一次当前血量与冲刺属性（用于控制器延迟初始化同步） */
 	UFUNCTION(BlueprintCallable, Category = "GAS|UI")
 	void BroadcastCurrentHUDAttributes();
@@ -239,6 +310,7 @@ public:
 protected:
 	virtual void PossessedBy(AController* NewController) override;
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void Tick(float DeltaTime) override;
 	virtual void Landed(const FHitResult& Hit) override;
 #if WITH_EDITOR
@@ -291,6 +363,13 @@ protected:
 	/** 自动脚步累计移动距离（厘米） */
 	float AccumulatedFootstepDistanceCm = 0.0f;
 	double LastLandedWorldTime = -10.0;
+
+	/** 蓄力累计躯干打断伤害与最近一次受击时间戳 */
+	float AccumulatedChargeInterruptDamage = 0.0f;
+	double LastChargeInterruptDamageTime = -100.0;
+
+	/** 射后强制缩掩体定时器句柄（Phase 3 狙击 4 拍节奏） */
+	FTimerHandle PostShotCoverTimerHandle;
 
 	/** 钩爪程序化第一人称手臂/镜头弹簧状态 */
 	void EnsureProceduralFPCaches();

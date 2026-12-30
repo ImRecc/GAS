@@ -2,6 +2,7 @@
 
 #include "CombatJuiceSubsystem.h"
 
+#include "CombatEventBusSubsystem.h"
 #include "Components/MeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -31,10 +32,84 @@ bool UCombatJuiceSubsystem::ShouldCreateSubsystem(UObject* Outer) const
 	return World && World->IsGameWorld();
 }
 
+void UCombatJuiceSubsystem::OnWorldBeginPlay(UWorld& InWorld)
+{
+	Super::OnWorldBeginPlay(InWorld);
+	if (UCombatEventBusSubsystem* EventBus = InWorld.GetSubsystem<UCombatEventBusSubsystem>())
+	{
+		EventBus->OnActorDied.AddUniqueDynamic(this, &UCombatJuiceSubsystem::HandleBusActorDied);
+		EventBus->OnCombatHitOccurred.AddUniqueDynamic(this, &UCombatJuiceSubsystem::HandleBusCombatHitOccurred);
+		EventBus->OnWarningPulseRequested.AddUniqueDynamic(this, &UCombatJuiceSubsystem::HandleBusWarningPulseRequested);
+	}
+}
+
 void UCombatJuiceSubsystem::Deinitialize()
 {
+	if (UWorld* World = GetWorld())
+	{
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
+		{
+			EventBus->OnActorDied.RemoveDynamic(this, &UCombatJuiceSubsystem::HandleBusActorDied);
+			EventBus->OnCombatHitOccurred.RemoveDynamic(this, &UCombatJuiceSubsystem::HandleBusCombatHitOccurred);
+			EventBus->OnWarningPulseRequested.RemoveDynamic(this, &UCombatJuiceSubsystem::HandleBusWarningPulseRequested);
+		}
+	}
 	ResetAllTransientEffects();
 	Super::Deinitialize();
+}
+
+void UCombatJuiceSubsystem::HandleBusActorDied(AActor* DeadActor, AActor* KillerActor)
+{
+	if (!DeadActor)
+	{
+		return;
+	}
+	if (const APawn* DeadPawn = Cast<APawn>(DeadActor); DeadPawn && DeadPawn->IsPlayerControlled())
+	{
+		SetWeaponWheelSlowMo(false);
+		return;
+	}
+	if (!HasActiveDeathDissolve(DeadActor))
+	{
+		TriggerDeathDissolve(DeadActor, 0.85f);
+	}
+	if (const APawn* KillerPawn = Cast<APawn>(KillerActor); KillerPawn && KillerPawn->IsPlayerControlled())
+	{
+		TriggerHitstop(0.045f, 0.06f);
+	}
+}
+
+void UCombatJuiceSubsystem::HandleBusCombatHitOccurred(
+	AActor* InstigatorActor,
+	AActor* VictimActor,
+	bool bIsWeakspot,
+	float EffectiveDamage,
+	bool bVictimDiedNow,
+	FVector HitLocation,
+	FVector HitNormal,
+	EPhysicalSurface VictimSurface)
+{
+	if (!VictimActor || InstigatorActor == VictimActor)
+	{
+		return;
+	}
+	if (const APawn* VictimPawn = Cast<APawn>(VictimActor); VictimPawn && VictimPawn->IsPlayerControlled())
+	{
+		return;
+	}
+	TriggerHitFlash(VictimActor, bIsWeakspot ? 0.15f : 0.10f, 1.0f);
+	if (const APawn* InstPawn = Cast<APawn>(InstigatorActor); InstPawn && InstPawn->IsPlayerControlled())
+	{
+		if (bIsWeakspot || EffectiveDamage >= 28.0f)
+		{
+			TriggerHitstop(bIsWeakspot ? 0.025f : 0.028f, 0.06f);
+		}
+	}
+}
+
+void UCombatJuiceSubsystem::HandleBusWarningPulseRequested(AActor* TargetActor, float PulseAlpha)
+{
+	SetWarningPulseCPD(TargetActor, PulseAlpha);
 }
 
 void UCombatJuiceSubsystem::ResetAllTransientEffects()
@@ -64,6 +139,7 @@ void UCombatJuiceSubsystem::ResetAllTransientEffects()
 		}
 	}
 	ActiveTransientLights.Empty();
+	LastHitstopRealTime = -10.0;
 
 	if (UWorld* World = GetWorld())
 	{
@@ -392,6 +468,22 @@ void UCombatJuiceSubsystem::ApplyBotColorTheme(AActor* TargetActor, FLinearColor
 		Mesh->SetCustomPrimitiveDataFloat(CPD_AccentGIndex, AccentEmissive.G);
 		Mesh->SetCustomPrimitiveDataFloat(CPD_AccentBIndex, AccentEmissive.B);
 	}
+}
+
+bool UCombatJuiceSubsystem::HasActiveDeathDissolve(const AActor* TargetActor) const
+{
+	if (!TargetActor)
+	{
+		return false;
+	}
+	for (const FCPDAnimation& Anim : ActiveCPDAnims)
+	{
+		if (Anim.Actor.Get() == TargetActor && Anim.ChannelIndex == CPD_DeathDissolveIndex)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 void UCombatJuiceSubsystem::ApplyDeathDissolveOverlay(AActor* DeadActor, UMaterialInterface* DissolveMaterial, float DurationSec)

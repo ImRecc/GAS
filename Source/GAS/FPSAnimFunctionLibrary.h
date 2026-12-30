@@ -11,6 +11,7 @@
 #include "FPSAnimFunctionLibrary.generated.h"
 
 class ACharacter;
+class UAnimMontage;
 class UGameplayEffect;
 class UGameplayAbility;
 class UAbilitySystemComponent;
@@ -416,7 +417,8 @@ public:
 		class AAIController* AIController,
 		AActor* TargetActor,
 		float StrafeDistanceCm = 220.0f,
-		float CooldownSeconds = 1.4f
+		float CooldownSeconds = 1.4f,
+		bool bAllowWhileAttacking = false
 	);
 
 	/**
@@ -453,6 +455,10 @@ public:
 		float BaseDamage = 35.0f,
 		float ImpulseStrength = 1100.0f
 	);
+
+	/** 定向停止指定技能蒙太奇（优先走 EnemyRigDriver，兼容普通 Character Mesh，绝不无参停播误杀死亡/硬直） */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_StopMontageIfPlaying"))
+	static void CFLF_StopMontageIfPlaying(AActor* BotActor, UAnimMontage* Montage, float BlendOutTime = 0.15f);
 
 	/**
 	 * 平滑将模型局部姿态对齐到当前地面法线坡度（仅倾斜 Mesh 组件，保持胶囊体垂直）
@@ -499,6 +505,39 @@ public:
 		class UEnvQuery* SniperPerchQuery = nullptr,
 		class UEnvQuery* SniperRetreatQuery = nullptr,
 		bool bIsKitingSniper = false
+	);
+
+	/** Phase 3: 读取 Bot 的 UBotTacticalProfile DataAsset（无则返回 nullptr） */
+	UFUNCTION(BlueprintPure, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_GetBotTacticalProfile", Keywords = "AI Tactical Profile DataAsset CFLF"))
+	static class UBotTacticalProfile* CFLF_GetBotTacticalProfile(const AActor* BotActor);
+
+	/** Phase 3: 狙击手等开火后触发强制缩回掩体窗口（读取 Profile 的 PostShotCoverDurationMin/Max） */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_NotifyBotPostShotCover", Keywords = "AI Sniper PostShot Cover Retreat CFLF"))
+	static void CFLF_NotifyBotPostShotCover(AActor* BotActor);
+
+	/** Phase 3: 门控 ST_Enemy_Arena Positioning -> Attack 过渡条件（避免必选掩体/撤退/投雷/召唤被 0.85s 强行拽走） */
+	UFUNCTION(BlueprintPure, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_CanBotAttemptAttack", Keywords = "AI Can Attempt Attack Gate StateTree CFLF"))
+	static bool CFLF_CanBotAttemptAttack(
+		AActor* BotActor,
+		AActor* TargetActor,
+		const FEnemyCombatInfo& CombatInfo,
+		const UEnemyMovesetData* MovesetData,
+		const TMap<FGameplayTag, float>& LastUsedTimeMap,
+		float CurrentWorldTime
+	);
+
+	/** Phase 3: STE_EnemyCombatContext 单节点刷新入口（上报 LKP、分配角色、狙击风筝急停并计算 bOutCanAttemptAttack） */
+	UFUNCTION(BlueprintCallable, Category = "FPS|Combat|AI", meta = (DisplayName = "CFLF_UpdateBotEvaluatorContext", Keywords = "AI Evaluator Context Update LKP Role AttackGate CFLF"))
+	static void CFLF_UpdateBotEvaluatorContext(
+		class AAIController* AIController,
+		AActor* BotActor,
+		AActor* TargetActor,
+		const UEnemyMovesetData* MovesetData,
+		EEnemyMoveStyle MoveStyle,
+		const TMap<FGameplayTag, float>& LastUsedTimeMap,
+		float CurrentWorldTime,
+		FEnemyCombatInfo& OutCombatInfo,
+		bool& bOutCanAttemptAttack
 	);
 #pragma endregion
 

@@ -1,6 +1,8 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "GASAudioSubsystem.h"
+#include "CombatEventBusSubsystem.h"
+#include "DoomBaseCharacter.h"
 #include "AbilitySystemBlueprintLibrary.h"
 #include "AbilitySystemComponent.h"
 #include "Components/AudioComponent.h"
@@ -294,6 +296,19 @@ void UGASAudioSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 		return;
 	}
 
+	if (UCombatEventBusSubsystem* EventBus = InWorld.GetSubsystem<UCombatEventBusSubsystem>())
+	{
+		EventBus->OnCombatBarkRequested.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleCombatBarkRequested);
+		EventBus->OnActorDied.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusActorDied);
+		EventBus->OnPlayerLowHealthChanged.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusPlayerLowHealthChanged);
+		EventBus->OnCombatHitOccurred.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusCombatHitOccurred);
+		EventBus->OnGameplaySFXRequested.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusGameplaySFXRequested);
+		EventBus->OnSurfaceFeedbackRequested.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusSurfaceFeedbackRequested);
+		EventBus->OnManagedLoopRequested.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusManagedLoopRequested);
+		EventBus->OnManagedLoopModulationRequested.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusManagedLoopModulationRequested);
+		EventBus->OnThreatPriorityDuckRequested.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusThreatPriorityDuckRequested);
+	}
+
 	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
 	if (!Settings)
 	{
@@ -320,6 +335,18 @@ void UGASAudioSubsystem::Deinitialize()
 	{
 		World->GetTimerManager().ClearTimer(MusicDuckReleaseTimerHandle);
 		World->GetTimerManager().ClearTimer(ThreatDuckReleaseTimerHandle);
+		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
+		{
+			EventBus->OnCombatBarkRequested.RemoveDynamic(this, &UGASAudioSubsystem::HandleCombatBarkRequested);
+			EventBus->OnActorDied.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusActorDied);
+			EventBus->OnPlayerLowHealthChanged.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusPlayerLowHealthChanged);
+			EventBus->OnCombatHitOccurred.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusCombatHitOccurred);
+			EventBus->OnGameplaySFXRequested.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusGameplaySFXRequested);
+			EventBus->OnSurfaceFeedbackRequested.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusSurfaceFeedbackRequested);
+			EventBus->OnManagedLoopRequested.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusManagedLoopRequested);
+			EventBus->OnManagedLoopModulationRequested.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusManagedLoopModulationRequested);
+			EventBus->OnThreatPriorityDuckRequested.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusThreatPriorityDuckRequested);
+		}
 	}
 	bIsThreatDuckActive = false;
 	ActiveThreatPlayerSFXScale = 1.0f;
@@ -362,6 +389,146 @@ void UGASAudioSubsystem::Deinitialize()
 	CurrentTrackId = NAME_None;
 
 	Super::Deinitialize();
+}
+
+void UGASAudioSubsystem::HandleCombatBarkRequested(AActor* SpeakerActor, EGASFeedbackEvent BarkEvent, float VolumeScale)
+{
+	if (!IsValid(SpeakerActor) || BarkEvent == EGASFeedbackEvent::None)
+	{
+		return;
+	}
+
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(SpeakerActor))
+	{
+		if (DoomChar->bIsDead)
+		{
+			return;
+		}
+	}
+
+	PlayGameplaySFX(
+		BarkEvent,
+		SpeakerActor->GetActorLocation() + FVector(0.0f, 0.0f, 75.0f),
+		SpeakerActor,
+		VolumeScale,
+		FMath::FRandRange(0.95f, 1.05f)
+	);
+}
+
+void UGASAudioSubsystem::HandleBusActorDied(AActor* DeadActor, AActor* KillerActor)
+{
+	if (!DeadActor)
+	{
+		return;
+	}
+	if (const APawn* DeadPawn = Cast<APawn>(DeadActor); DeadPawn && DeadPawn->IsPlayerControlled())
+	{
+		SetMusicMuffled(false, FName(TEXT("WeaponWheel")));
+	}
+	NotifyCombatKill(KillerActor, DeadActor);
+	StopAllManagedLoopsForActor(DeadActor, 0.08f);
+}
+
+void UGASAudioSubsystem::HandleBusPlayerLowHealthChanged(bool bIsLowHealth)
+{
+	SetMusicMuffled(bIsLowHealth, FName(TEXT("LowHealth")));
+}
+
+void UGASAudioSubsystem::HandleBusCombatHitOccurred(
+	AActor* InstigatorActor,
+	AActor* VictimActor,
+	bool bIsWeakspot,
+	float EffectiveDamage,
+	bool bVictimDiedNow,
+	FVector HitLocation,
+	FVector HitNormal,
+	EPhysicalSurface VictimSurface)
+{
+	NotifyCombatHit(InstigatorActor, VictimActor, bIsWeakspot, HitLocation, HitNormal, VictimSurface);
+}
+
+void UGASAudioSubsystem::HandleBusGameplaySFXRequested(
+	EGASFeedbackEvent EventType,
+	FVector Location,
+	AActor* ContextActor,
+	float VolumeScale,
+	float PitchScale)
+{
+	PlayGameplaySFX(EventType, Location, ContextActor, VolumeScale, PitchScale);
+}
+
+void UGASAudioSubsystem::HandleBusSurfaceFeedbackRequested(
+	EGASFeedbackEvent EventType,
+	EPhysicalSurface SurfaceType,
+	FVector Location,
+	FVector Normal,
+	AActor* ContextActor,
+	float VolumeScale,
+	float PitchScale,
+	USceneComponent* AttachedTo)
+{
+	PlaySurfaceFeedback(EventType, SurfaceType, Location, Normal, ContextActor, VolumeScale, PitchScale, AttachedTo);
+}
+
+void UGASAudioSubsystem::HandleBusManagedLoopRequested(
+	AActor* OwnerActor,
+	bool bStart,
+	EGASFeedbackEvent EventType,
+	FName LoopKey,
+	bool bAutoDetectSurface,
+	EPhysicalSurface OverrideSurface,
+	float FadeSeconds,
+	float VolumeScale)
+{
+	if (!OwnerActor)
+	{
+		return;
+	}
+	if (bStart)
+	{
+		StartManagedLoop(OwnerActor, EventType, LoopKey, bAutoDetectSurface, OverrideSurface, FadeSeconds, VolumeScale);
+	}
+	else if (LoopKey.IsNone())
+	{
+		StopAllManagedLoopsForActor(OwnerActor, FadeSeconds);
+	}
+	else
+	{
+		StopManagedLoop(OwnerActor, LoopKey, FadeSeconds);
+	}
+}
+
+void UGASAudioSubsystem::HandleBusManagedLoopModulationRequested(
+	AActor* OwnerActor,
+	FName LoopKey,
+	FName FloatParamName,
+	float FloatParamValue,
+	float PitchMultiplier,
+	float VolumeMultiplier,
+	float LowPassCutoffHz)
+{
+	if (!OwnerActor || LoopKey.IsNone())
+	{
+		return;
+	}
+	if (!FloatParamName.IsNone() && IsManagedLoopMetaSound(OwnerActor, LoopKey))
+	{
+		SetManagedLoopFloatParameter(OwnerActor, LoopKey, FloatParamName, FloatParamValue);
+		return;
+	}
+	if (PitchMultiplier > 0.0f)
+	{
+		SetManagedLoopPitchAndVolume(OwnerActor, LoopKey, PitchMultiplier, VolumeMultiplier, 0.08f);
+	}
+	if (LowPassCutoffHz > 0.0f)
+	{
+		SetManagedLoopLowPassFilter(OwnerActor, LoopKey, LowPassCutoffHz);
+	}
+}
+
+void UGASAudioSubsystem::HandleBusThreatPriorityDuckRequested(float HoldSeconds, float MusicDuckMult, float PlayerSFXScale)
+{
+	TriggerThreatPriorityDuck(HoldSeconds, MusicDuckMult, PlayerSFXScale);
 }
 
 // ----------------------------------------------------------------------------
@@ -1350,6 +1517,23 @@ void UGASAudioSubsystem::HandleThreatDuckRelease()
 	ActiveThreatPlayerSFXScale = 1.0f;
 }
 
+void UGASAudioSubsystem::ClearThreatPriorityDuck()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(ThreatDuckReleaseTimerHandle);
+		World->GetTimerManager().ClearTimer(MusicDuckReleaseTimerHandle);
+	}
+	bIsThreatDuckActive = false;
+	ActiveThreatPlayerSFXScale = 1.0f;
+	if (bIsMusicDucked)
+	{
+		bIsMusicDucked = false;
+		CurrentDuckMultiplier = 1.0f;
+		ApplyCurrentMixToActiveMusic(0.10f);
+	}
+}
+
 namespace
 {
 	void RetireLoopInstance(FGASManagedLoopInstance& Inst, const float FadeOutSeconds)
@@ -1630,16 +1814,12 @@ bool UGASAudioSubsystem::UpdateManagedLoopSurface(
 
 void UGASAudioSubsystem::StopAllManagedLoopsForActor(AActor* OwnerActor, const float FadeOutSeconds)
 {
-	if (!OwnerActor)
-	{
-		return;
-	}
-
+	const bool bStopAll = (OwnerActor == nullptr);
 	int32 StoppedCount = 0;
 	for (int32 i = ActiveManagedLoops.Num() - 1; i >= 0; --i)
 	{
 		FGASManagedLoopInstance& Inst = ActiveManagedLoops[i];
-		if (!Inst.OwnerActor.IsValid() || Inst.OwnerActor.Get() == OwnerActor)
+		if (bStopAll || !Inst.OwnerActor.IsValid() || Inst.OwnerActor.Get() == OwnerActor)
 		{
 			RetireLoopInstance(Inst, Inst.OwnerActor.IsValid() ? FadeOutSeconds : 0.0f);
 			ActiveManagedLoops.RemoveAtSwap(i);
@@ -1648,7 +1828,8 @@ void UGASAudioSubsystem::StopAllManagedLoopsForActor(AActor* OwnerActor, const f
 	}
 	if (StoppedCount > 0)
 	{
-		TraceAudioEvent(FString::Printf(TEXT("LoopSTOPALL Owner=%s Count=%d Fade=%.2fs"), *OwnerActor->GetName(), StoppedCount, FadeOutSeconds), FColor::Yellow);
+		TraceAudioEvent(FString::Printf(TEXT("LoopSTOPALL Owner=%s Count=%d Fade=%.2fs"),
+			OwnerActor ? *OwnerActor->GetName() : TEXT("<ALL>"), StoppedCount, FadeOutSeconds), FColor::Yellow);
 	}
 }
 
@@ -1747,6 +1928,69 @@ bool UGASAudioSubsystem::SetManagedLoopLowPassFilter(AActor* OwnerActor, FName L
 			Inst.AudioComp->SetLowPassFilterFrequency(ClampedHz);
 		}
 		return true;
+	}
+	return false;
+}
+
+bool UGASAudioSubsystem::SetManagedLoopFloatParameter(
+	AActor* OwnerActor,
+	FName LoopKey,
+	FName ParamName,
+	const float Value)
+{
+	if (!OwnerActor || ParamName.IsNone())
+	{
+		return false;
+	}
+
+	if (LoopKey.IsNone())
+	{
+		LoopKey = FName(TEXT("DefaultLoop"));
+	}
+
+	for (FGASManagedLoopInstance& Inst : ActiveManagedLoops)
+	{
+		if (Inst.OwnerActor.Get() != OwnerActor || Inst.LoopKey != LoopKey)
+		{
+			continue;
+		}
+		if (!IsValid(Inst.AudioComp) || !Inst.AudioComp->IsPlaying())
+		{
+			return false;
+		}
+		Inst.AudioComp->SetFloatParameter(ParamName, Value);
+		return true;
+	}
+	return false;
+}
+
+bool UGASAudioSubsystem::IsManagedLoopMetaSound(AActor* OwnerActor, FName LoopKey) const
+{
+	if (!OwnerActor)
+	{
+		return false;
+	}
+
+	if (LoopKey.IsNone())
+	{
+		LoopKey = FName(TEXT("DefaultLoop"));
+	}
+
+	for (const FGASManagedLoopInstance& Inst : ActiveManagedLoops)
+	{
+		if (Inst.OwnerActor.Get() != OwnerActor || Inst.LoopKey != LoopKey)
+		{
+			continue;
+		}
+		if (!IsValid(Inst.AudioComp) || !Inst.AudioComp->IsPlaying())
+		{
+			return false;
+		}
+		if (const USoundBase* Snd = Inst.AudioComp->GetSound())
+		{
+			return Snd->GetClass() && Snd->GetClass()->GetFName() == FName(TEXT("MetaSoundSource"));
+		}
+		return false;
 	}
 	return false;
 }

@@ -13,6 +13,11 @@ public class GAS : ModuleRules
 
         PrivateDependencyModuleNames.AddRange(new string[] { "AnimGraphRuntime" });
 
+		if (Target.bBuildDeveloperTools || (Target.Configuration != UnrealTargetConfiguration.Shipping && Target.Configuration != UnrealTargetConfiguration.Test))
+		{
+			PrivateDependencyModuleNames.Add("GameplayDebugger");
+		}
+
 		if (Target.bBuildEditor)
 		{
 			PrivateDependencyModuleNames.AddRange(new string[]
@@ -22,7 +27,10 @@ public class GAS : ModuleRules
 				"BlueprintGraph",
 				"KismetCompiler",
 				"AssetTools",
-				"AssetRegistry"
+				"AssetRegistry",
+				"StateTreeModule",
+				"StateTreeEditorModule",
+				"PropertyBindingUtils"
 			});
 		}
 

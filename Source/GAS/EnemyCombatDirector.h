@@ -9,6 +9,8 @@
 #include "GASFeedbackData.h"
 #include "EnemyCombatDirector.generated.h"
 
+GAS_API DECLARE_LOG_CATEGORY_EXTERN(LogGASAI, Log, All);
+
 class APlayerCameraManager;
 
 /**
@@ -77,6 +79,26 @@ public:
 	/** 战术预订锁默认有效时长（秒） */
 	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Squad Coordination", meta = (ClampMin = "0.5", UIMin = "0.5"))
 	float TacticalSpotReservationDurationSec = 4.0f;
+
+	/** 反掩体驱赶手雷全局冷却（秒，D4-A） */
+	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Squad Coordination|Grenade", meta = (ClampMin = "1.0", UIMin = "1.0"))
+	float FlushGrenadeGlobalCooldownSec = 6.0f;
+
+	/** 全小队连续失视野多久后触发驱赶手雷（秒，高机动 FPS 锁定区间 1.3~1.6s） */
+	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Squad Coordination|Grenade", meta = (ClampMin = "0.5", UIMin = "0.5"))
+	float SquadNoLOSGrenadeThresholdSec = 1.4f;
+
+	/** 单只母体最多同时存活的召唤无人机数（D5-A） */
+	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Squad Coordination|Summon", meta = (ClampMin = "1", UIMin = "1"))
+	int32 MaxSummonedDronesPerMother = 2;
+
+	/** 全场最多同时存活的召唤无人机总数（D5-A） */
+	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Squad Coordination|Summon", meta = (ClampMin = "1", UIMin = "1"))
+	int32 MaxSummonedDronesGlobal = 4;
+
+	/** 母体死亡时是否同步引爆其召唤的无人机（默认 false：召唤物保留独立作战，仍受全局上限与零掉落约束） */
+	UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "Squad Coordination|Summon")
+	bool bSelfDestructSummonedDronesOnMotherDeath = false;
 };
 
 /**
@@ -125,6 +147,21 @@ struct FTacticalSpotReservation
 
 	UPROPERTY()
 	float ExpireTimeSeconds = 0.0f;
+};
+
+USTRUCT()
+struct FSummonedDroneRecord
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	TWeakObjectPtr<AActor> MotherActor;
+
+	UPROPERTY()
+	TWeakObjectPtr<AActor> DroneActor;
+
+	UPROPERTY()
+	float SpawnTimeSec = 0.0f;
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnEnemyTokenRevoked, AActor*, RevokedEnemy);
@@ -185,6 +222,22 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|EQS")
 	bool TryConsumeEQSCooldown(AActor* BotActor, float CooldownSeconds = 1.2f);
 
+	/** 退还失败或空结果 EQS/侧移消耗的冷却锁，防饥饿锁死紧急撤退或换位 */
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|EQS")
+	void RefundEQSCooldown(AActor* BotActor);
+
+	/** 持久化更新并返回 Bot 连续失视野时长（跨 StateTree 状态重入不归零） */
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Perception")
+	float UpdateAndGetBotNoLOSDuration(AActor* BotActor, bool bHasLOS, float CurrentWorldTime);
+
+	/** 只读查询 Bot 当前连续失视野时长 */
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Perception")
+	float GetBotNoLOSDuration(const AActor* BotActor) const;
+
+	/** 输出详细导演调试摘要（供 gas.ai.director status 使用） */
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Debug")
+	FString GetDetailedDebugString() const;
+
 	/**
 	 * 获取当前令牌分配调试字符串（如 "Melee: 1/2 | Ranged: 2/2"）
 	 */
@@ -242,6 +295,23 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|DroneSlots")
 	void ReleaseDroneOverheadSlot(AActor* DroneActor);
 
+	/**
+	 * 双环 3D 无人机反掩体抢位采样器（帧预算限流 <= 1 机/帧 + Aeonix 体素 0 射线预筛 + Top-4~5 短路 LOS）
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|DroneSlots")
+	bool RequestDroneFlushOrOverheadSlot(
+		AActor* DroneActor,
+		AActor* TargetActor,
+		EDroneHarasserStyle Style,
+		bool bAntiCoverFlush,
+		float MinRadius,
+		float MaxRadius,
+		float MinHeightAboveTarget,
+		float MaxHeightAboveTarget,
+		FVector& OutSlotWorldLocation,
+		bool& bOutDeferredByFrameBudget
+	);
+
 	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Config")
 	void SetTokenTimeoutEnabled(bool bEnabled);
 
@@ -291,12 +361,82 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Config")
 	float GetTacticalSpotReservationRadiusCm() const { return TacticalSpotReservationRadiusCm; }
 
+	// ========================================================================
+	// Phase 3: F.E.A.R. 式小队 LKP、角色分工、手雷协调 (D4-A) 与召唤管控 (D5-A)
+	// ========================================================================
+
+	/** 上报单只 Bot 对目标的视线结果，维护全小队共享 LKP 与 SquadNoLOSSeconds */
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Squad")
+	void ReportTargetSighting(AActor* BotActor, AActor* TargetActor, bool bHasLOS);
+
+	/** 获取小队最近一次已知玩家位置 (LKP) */
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Squad")
+	FVector GetLastKnownPlayerPos(bool& bOutHasValidLKP) const;
+
+	/** 获取全小队共同丢失玩家视线的持续秒数（任一存活队友见玩家即归零） */
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Squad")
+	float GetSquadNoLOSSeconds() const;
+
+	/** 获取当前担任火力锚点 (Anchor) 的 Bot */
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Squad")
+	AActor* GetCurrentAnchorBot() const;
+
+	/** 获取或按需刷新该 Bot 的小队角色分工（Anchor / Flanker / Sniper / Rusher / Skirmisher） */
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Squad")
+	EBotSquadRole GetOrAssignSquadRole(AActor* BotActor);
+
+	/** 只读查询该 Bot 当前已分配的小队角色 */
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Squad")
+	EBotSquadRole GetAssignedSquadRole(const AActor* BotActor) const;
+
+	/** 记录 Bot 首次进入战斗的世界时间（用于召唤延迟判断） */
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Squad")
+	void MarkBotEnteredCombat(AActor* BotActor);
+
+	/** 查询 Bot 已处于战斗中的秒数 */
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Squad")
+	float GetBotCombatElapsedSeconds(const AActor* BotActor) const;
+
+	/** 只读查询当前是否满足小队反掩体驱赶手雷释放条件（D4-A） */
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Squad")
+	bool CanClaimFlushGrenade(const AActor* BotActor, float RequiredNoLOSSec = 1.4f) const;
+
+	/** 原子占用小队反掩体驱赶手雷全局冷却（D4-A） */
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Squad")
+	bool TryClaimFlushGrenade(AActor* BotActor, float GlobalCooldownSec = -1.0f);
+
+	/** 投雷前摇或顶空检测失败时退还本次手雷冷却占用 */
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Squad")
+	void RefundFlushGrenadeClaim(AActor* BotActor);
+
+	/** 查询全局驱赶手雷剩余冷却秒数 */
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Squad")
+	float GetFlushGrenadeCooldownRemaining() const;
+
+	/** 查询母体是否允许继续召唤无人机（D5-A：独立配额，默认每母体 <=2、全场 <=4） */
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Summon")
+	bool CanSummonDrone(const AActor* MotherActor, int32 MaxPerMother = -1, int32 MaxGlobal = -1) const;
+
+	/** 注册母体召唤出来的无人机，供配额统计与母体死亡联动自爆（D5-A） */
+	UFUNCTION(BlueprintCallable, Category = "Enemy Combat Director|Summon")
+	void RegisterSummonedDrone(AActor* MotherActor, AActor* DroneActor);
+
+	/** 查询活跃召唤无人机数（MotherActor 为空时返回全场总数） */
+	UFUNCTION(BlueprintPure, Category = "Enemy Combat Director|Summon")
+	int32 GetActiveSummonedDroneCount(const AActor* MotherActor = nullptr) const;
+
 protected:
 	/** 清理已销毁的 Actor 或持有超时的活动令牌 */
 	void CleanStaleTokens();
 
 	/** 清理失效或过期的战术点预订 */
 	void CleanStaleReservations();
+
+	/** 清理已销毁/死亡的召唤无人机记录 */
+	void CleanStaleSummonedDrones() const;
+
+	/** 按节流周期刷新小队 Anchor / Flanker / Sniper 角色分工 */
+	void RefreshSquadRolesIfNeeded();
 
 	/** 判断指定 Actor 是否处于玩家主摄像机视野内 */
 	bool IsActorInPlayerView(const AActor* TargetActor, const APlayerCameraManager* CamMgr) const;
@@ -311,9 +451,15 @@ private:
 	/** 记录每只 Bot 上一次触发低频 EQS 战术查询的世界时间戳（使用弱指针自动防死怪泄漏） */
 	TMap<TWeakObjectPtr<AActor>, float> EQSLastQueryTimeMap;
 
+	/** 持久化记录每只 Bot 开始丢失目标视线的时间戳（跨 StateTree 切换不重置） */
+	TMap<TWeakObjectPtr<AActor>, float> BotNoLOSStartTimeMap;
+
 	/** 无人机 8 扇区头顶方位槽占用表 */
 	UPROPERTY()
 	TArray<FDroneOverheadSlotRecord> ActiveDroneSlots;
+
+	/** 反掩体抢位帧预算门控（每帧最多 1 只无人机重采样） */
+	uint64 LastDroneFlushFrame = 0;
 
 	/** 地面 Bot 掩体/狙击高台战术点预订表（防扎堆） */
 	UPROPERTY()
@@ -321,6 +467,26 @@ private:
 
 	/** 已触发过首次发现目标 Bark 的 Bot 集合 */
 	TSet<TWeakObjectPtr<AActor>> SpottedNotifiedBots;
+
+	/** Phase 3: 小队共享感知、角色分工、手雷协调与召唤追踪 */
+	TMap<TWeakObjectPtr<AActor>, float> BotLastLOSTimeMap;
+	TMap<TWeakObjectPtr<AActor>, float> BotCombatEnterTimeMap;
+	TMap<TWeakObjectPtr<AActor>, EBotSquadRole> AssignedSquadRoles;
+	TWeakObjectPtr<AActor> CurrentAnchorBot;
+	TWeakObjectPtr<AActor> LastSeenTargetActor;
+	FVector LastKnownPlayerPos = FVector::ZeroVector;
+	FVector LastKnownPlayerForward = FVector::ForwardVector;
+	double LastPlayerSightingTimeSec = -100.0;
+	double SquadNoLOSStartTimeSec = -1.0;
+	double LastRoleRefreshTimeSec = -10.0;
+	double LastLKPVLogTimeSec = -10.0;
+
+	double LastFlushGrenadeTimeSec = -100.0;
+	double PendingGrenadeClaimTimeSec = -100.0;
+	TWeakObjectPtr<AActor> LastGrenadeThrower;
+
+	UPROPERTY()
+	mutable TArray<FSummonedDroneRecord> SummonedDrones;
 
 	// 运行时配置缓存（初始化时从 UEnemyCombatSettings 读取）
 	int32 MaxMeleeTokens = 2;
@@ -335,5 +501,10 @@ private:
 	float BarkGlobalCooldownSeconds = 3.5f;
 	float TacticalSpotReservationRadiusCm = 500.0f;
 	float TacticalSpotReservationDurationSec = 4.0f;
+	float FlushGrenadeGlobalCooldownSec = 6.0f;
+	float SquadNoLOSGrenadeThresholdSec = 1.4f;
+	int32 MaxSummonedDronesPerMother = 2;
+	int32 MaxSummonedDronesGlobal = 4;
+	bool bSelfDestructSummonedDronesOnMotherDeath = false;
 	double LastGlobalBarkTimeSec = -10.0;
 };

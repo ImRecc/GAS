@@ -17,6 +17,7 @@
 #include "DoomBaseCharacter.h"
 #include "EnemyAnimBase.h"
 #include "GASAudioSubsystem.h"
+#include "GASCoreAssetSettings.h"
 #include "AbilitySystemComponent.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Engine/CollisionProfile.h"
@@ -376,7 +377,7 @@ void UFPSAnimFunctionLibrary::CFLF_SpawnTransientBeam(
 	}
 
 	BeamComp->SetStaticMesh(CachedCylinderMesh.Get());
-	if (UMaterialInterface* BeamMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Core/VFX/M_GAS_KineticBeam.M_GAS_KineticBeam")))
+	if (UMaterialInterface* BeamMat = UGASCoreAssetSettings::Get()->DefaultKineticBeamMaterial.LoadSynchronous())
 	{
 		BeamComp->SetMaterial(0, BeamMat);
 	}
@@ -590,6 +591,8 @@ bool UFPSAnimFunctionLibrary::CFLF_SoftRespawnPlayer(AActor* PlayerActor)
 
 	if (UAbilitySystemComponent* ASC = PlayerChar->GetAbilitySystemComponent())
 	{
+		ASC->CancelAllAbilities();
+
 		const FGameplayTag DeathTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"), false);
 		if (DeathTag.IsValid())
 		{
@@ -602,6 +605,14 @@ bool UFPSAnimFunctionLibrary::CFLF_SoftRespawnPlayer(AActor* PlayerActor)
 		const float MaxDash = FMath::Max(1.0f, ASC->GetNumericAttribute(UDoomAttributeSet::GetMaxDashCountAttribute()));
 		ASC->SetNumericAttributeBase(UDoomAttributeSet::GetDashCountAttribute(), MaxDash);
 	}
+
+	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
+	{
+		AudioSub->ClearAllMusicMuffles();
+		AudioSub->ClearThreatPriorityDuck();
+	}
+
+	PlayerChar->ResetTransientPlayerFeedback();
 
 	AActor* StartSpot = nullptr;
 	if (AGameModeBase* GM = World->GetAuthGameMode())

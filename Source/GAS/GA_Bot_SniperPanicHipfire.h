@@ -6,6 +6,8 @@
 #include "Abilities/GameplayAbility.h"
 #include "GA_Bot_SniperPanicHipfire.generated.h"
 
+class UAnimMontage;
+
 /**
  * 狙击手 Wraith 墙角紧急腰射自卫技能 (UGA_Bot_SniperPanicHipfire)
  * 当玩家突进 < 500 cm 且后背无退路时立即熄灭镜面反光并快速连射 3 发自卫。
@@ -63,6 +65,9 @@ private:
 
 	UPROPERTY()
 	TWeakObjectPtr<AActor> LockedTarget;
+
+	UPROPERTY(Transient)
+	TWeakObjectPtr<UAnimMontage> ActiveAbilityMontage;
 
 	FTimerHandle WindupTimerHandle;
 	FTimerHandle ShotTimerHandle;

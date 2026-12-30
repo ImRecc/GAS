@@ -30,6 +30,17 @@ UGA_Bot_ArcSlam::UGA_Bot_ArcSlam()
 	if (AttackingTag.IsValid())
 	{
 		ActivationOwnedTags.AddTag(AttackingTag);
+		ActivationBlockedTags.AddTag(AttackingTag);
+	}
+	const FGameplayTag DeadTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"), false);
+	if (DeadTag.IsValid())
+	{
+		ActivationBlockedTags.AddTag(DeadTag);
+	}
+	const FGameplayTag StaggerTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+	if (StaggerTag.IsValid())
+	{
+		ActivationBlockedTags.AddTag(StaggerTag);
 	}
 
 	FollowupAbilityTag = FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.EliteFollowupUppercut"), false);
@@ -63,15 +74,15 @@ void UGA_Bot_ArcSlam::ActivateAbility(
 	const FGameplayAbilityActivationInfo ActivationInfo,
 	const FGameplayEventData* TriggerEventData)
 {
-	if (!CommitAbility(Handle, ActorInfo, ActivationInfo))
+	AActor* Avatar = GetAvatarActorFromActorInfo();
+	UWorld* World = Avatar ? Avatar->GetWorld() : nullptr;
+	if (!Avatar || !World || UFPSAnimFunctionLibrary::CFLF_IsBotAirborneOrLaunching(Avatar))
 	{
 		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
 		return;
 	}
 
-	AActor* Avatar = GetAvatarActorFromActorInfo();
-	UWorld* World = Avatar ? Avatar->GetWorld() : nullptr;
-	if (!Avatar || !World)
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar); DoomChar && DoomChar->bIsDead)
 	{
 		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
 		return;
@@ -79,6 +90,12 @@ void UGA_Bot_ArcSlam::ActivateAbility(
 
 	AActor* Target = ResolveHostileTarget(Avatar);
 	if (!Target)
+	{
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
+	}
+
+	if (!CommitAbility(Handle, ActorInfo, ActivationInfo))
 	{
 		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
 		return;
@@ -95,10 +112,12 @@ void UGA_Bot_ArcSlam::ActivateAbility(
 
 	if (UEnemyRigDriverComponent* RigDriver = Avatar->FindComponentByClass<UEnemyRigDriverComponent>())
 	{
-		RigDriver->PlayDriverActionOrSequence(
+		float DummyLen = 0.0f;
+		ActiveAbilityMontage = RigDriver->PlayDriverActionOrSequenceTracked(
 			FGameplayTag::RequestGameplayTag(FName("Ability.Enemy.Attack.EliteDashSlam"), false),
 			1.0f,
-			NAME_None
+			NAME_None,
+			DummyLen
 		);
 	}
 
@@ -129,6 +148,21 @@ void UGA_Bot_ArcSlam::OnWindupFinished()
 	{
 		K2_EndAbility();
 		return;
+	}
+
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(AvatarChar); DoomChar && DoomChar->bIsDead)
+	{
+		K2_EndAbility();
+		return;
+	}
+	if (const UAbilitySystemComponent* ASC = GetAbilitySystemComponentFromActorInfo())
+	{
+		static const FGameplayTag StaggerTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+		if (StaggerTag.IsValid() && ASC->HasMatchingGameplayTag(StaggerTag))
+		{
+			K2_EndAbility();
+			return;
+		}
 	}
 
 	AActor* Target = LockedTarget.Get();
@@ -208,6 +242,21 @@ void UGA_Bot_ArcSlam::TickImpactCheck()
 		return;
 	}
 
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(AvatarChar); DoomChar && DoomChar->bIsDead)
+	{
+		K2_EndAbility();
+		return;
+	}
+	if (const UAbilitySystemComponent* ASC = GetAbilitySystemComponentFromActorInfo())
+	{
+		static const FGameplayTag StaggerTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+		if (StaggerTag.IsValid() && ASC->HasMatchingGameplayTag(StaggerTag))
+		{
+			K2_EndAbility();
+			return;
+		}
+	}
+
 	FlightElapsedSeconds += 0.04f;
 
 	const UCharacterMovementComponent* CMC = AvatarChar->GetCharacterMovement();
@@ -232,6 +281,21 @@ void UGA_Bot_ArcSlam::OnSlamImpact()
 	{
 		K2_EndAbility();
 		return;
+	}
+
+	if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar); DoomChar && DoomChar->bIsDead)
+	{
+		K2_EndAbility();
+		return;
+	}
+	if (const UAbilitySystemComponent* ASC = GetAbilitySystemComponentFromActorInfo())
+	{
+		static const FGameplayTag StaggerTag = FGameplayTag::RequestGameplayTag(FName("State.Enemy.Staggered"), false);
+		if (StaggerTag.IsValid() && ASC->HasMatchingGameplayTag(StaggerTag))
+		{
+			K2_EndAbility();
+			return;
+		}
 	}
 
 	if (ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar))
@@ -297,11 +361,16 @@ void UGA_Bot_ArcSlam::EndAbility(
 			World->GetTimerManager().ClearTimer(ImpactCheckTimerHandle);
 			World->GetTimerManager().ClearTimer(RecoveryTimerHandle);
 		}
+		if (UEnemyRigDriverComponent* RigDriver = Avatar->FindComponentByClass<UEnemyRigDriverComponent>())
+		{
+			RigDriver->StopDriverMontageIfPlaying(ActiveAbilityMontage.Get(), 0.15f);
+		}
 		if (ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar))
 		{
 			DoomChar->RestoreBallisticMovementParams();
 		}
 	}
+	ActiveAbilityMontage.Reset();
 
 	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
 }

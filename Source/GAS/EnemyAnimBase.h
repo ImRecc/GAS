@@ -39,6 +39,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anim|Locomotion")
 	TObjectPtr<UBlendSpace> LocomotionBS = nullptr;
 
+	/** 可选：持枪攻击/横移开火时自动切换的移动混合空间（如 ToiletMech 四向 Walk_*_Shoot） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anim|Locomotion")
+	TObjectPtr<UBlendSpace> AttackingLocomotionBS = nullptr;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anim|Locomotion")
 	TObjectPtr<UAnimSequence> IdleAnim = nullptr;
 
@@ -299,7 +303,7 @@ protected:
 	virtual void NativeThreadSafeUpdateAnimation(float DeltaSeconds) override;
 
 private:
-	void PullProfileAssets(bool bCombatStance, bool bDeployedStance = false);
+	void PullProfileAssets(bool bCombatStance, bool bDeployedStance = false, bool bAttacking = false);
 
 	FVector CachedVelocity = FVector::ZeroVector;
 	FRotator CachedActorRotation = FRotator::ZeroRotator;
@@ -314,6 +318,7 @@ private:
 	float CachedAimYaw = 0.0f;
 	float CachedAimPitch = 0.0f;
 	float PrevYawDeg = 0.0f;
+	float LastMoveDirectionDeg = 0.0f;
 	float CachedMoveThreshold = 10.0f;
 	float CachedReferenceWalkSpeed = 500.0f;
 	float CachedLocomotionPlayRateScale = 1.0f;
@@ -402,6 +407,17 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "EnemyRig")
 	float PlayDriverActionOrSequence(FGameplayTag ActionTag, float PlayRate = 1.0f, FName OverrideSlotName = NAME_None);
 
+	/** 优先播 Montage（若请求 OverrideSlotName 且资产槽位不匹配，则强制提取序列走该槽动态蒙太奇，绝不被 DefaultSlot 静默顶掉下肢），返回实际播放的 Montage 句柄供定向停播 */
+	UFUNCTION(BlueprintCallable, Category = "EnemyRig")
+	UAnimMontage* PlayDriverActionOrSequenceTracked(FGameplayTag ActionTag, float PlayRate, FName OverrideSlotName, float& OutPlayLength);
+
+	/** 定向停止指定 Montage（绝不无参停播误杀死亡/受击/连段） */
+	UFUNCTION(BlueprintCallable, Category = "EnemyRig")
+	void StopDriverMontageIfPlaying(UAnimMontage* Montage, float BlendOutTime = 0.15f);
+
+	UFUNCTION(BlueprintPure, Category = "EnemyRig")
+	UAnimMontage* GetLastPlayedActionMontage() const { return LastPlayedActionMontage.Get(); }
+
 	/** 普通受击触发 4 向轻抖动 Additive（不打断移动/开火） */
 	UFUNCTION(BlueprintCallable, Category = "EnemyRig")
 	bool PlayDirectionalLightHitReact(AActor* InstigatorActor, float PlayRate = 1.15f);
@@ -449,6 +465,9 @@ private:
 
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialBillboardComponent> SniperGlintComp = nullptr;
+
+	UPROPERTY(Transient)
+	TWeakObjectPtr<UAnimMontage> LastPlayedActionMontage;
 
 	bool bSniperGlintActive = false;
 	float GlintInitialSizeCm = 24.0f;

@@ -6,11 +6,15 @@
 #include "AbilitySystemBlueprintLibrary.h"
 #include "AbilitySystemComponent.h"
 #include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
 #include "Animation/AnimSequence.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "DoomBaseCharacter.h"
 #include "EnemyAnimBase.h"
 #include "EnemyCombatDirector.h"
 #include "Engine/World.h"
+#include "FPSAnimFunctionLibrary.h"
+#include "GASCoreAssetSettings.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "TimerManager.h"
@@ -31,6 +35,7 @@ UGA_Bot_ToggleDeployStance::UGA_Bot_ToggleDeployStance()
 	if (AttackingTag.IsValid())
 	{
 		ActivationOwnedTags.AddTag(AttackingTag);
+		ActivationBlockedTags.AddTag(AttackingTag);
 	}
 	const FGameplayTag DeadTag = FGameplayTag::RequestGameplayTag(FName("State.Dead"), false);
 	if (DeadTag.IsValid())
@@ -68,18 +73,29 @@ void UGA_Bot_ToggleDeployStance::ForceUndeployIfDeployed(AActor* BotActor, float
 			{
 				if (CMC->MaxWalkSpeed < 10.0f)
 				{
-					CMC->MaxWalkSpeed = FMath::Max(150.0f, RestoreWalkSpeed);
+					float DefaultSpeed = RestoreWalkSpeed;
+					if (const ACharacter* CDOChar = Cast<ACharacter>(Char->GetClass()->GetDefaultObject()))
+					{
+						if (const UCharacterMovementComponent* CDOCMC = CDOChar->GetCharacterMovement())
+						{
+							if (CDOCMC->MaxWalkSpeed >= 150.0f)
+							{
+								DefaultSpeed = CDOCMC->MaxWalkSpeed;
+							}
+						}
+					}
+					CMC->MaxWalkSpeed = FMath::Max(150.0f, DefaultSpeed);
 				}
 			}
 		}
 	}
 }
 
-void UGA_Bot_ToggleDeployStance::PlayStanceTransitionAnim(AActor* Avatar, bool bEnteringDeployed)
+UAnimMontage* UGA_Bot_ToggleDeployStance::PlayStanceTransitionAnim(AActor* Avatar, bool bEnteringDeployed)
 {
 	if (!Avatar)
 	{
-		return;
+		return nullptr;
 	}
 
 	const FGameplayTag TagKey = FGameplayTag::RequestGameplayTag(
@@ -104,15 +120,17 @@ void UGA_Bot_ToggleDeployStance::PlayStanceTransitionAnim(AActor* Avatar, bool b
 
 	if (!SeqToPlay)
 	{
-		const TCHAR* FallbackPath = bEnteringDeployed
-			? TEXT("/Game/ParagonGRIMexe/Characters/Heroes/GRIM/Animations/Ability_Deploy_Start.Ability_Deploy_Start")
-			: TEXT("/Game/ParagonGRIMexe/Characters/Heroes/GRIM/Animations/Ability_R_Deploy_End.Ability_R_Deploy_End");
-		SeqToPlay = LoadObject<UAnimSequence>(nullptr, FallbackPath);
+		if (const UGASCoreAssetSettings* CoreAssets = UGASCoreAssetSettings::Get())
+		{
+			SeqToPlay = bEnteringDeployed
+				? CoreAssets->DefaultTurretDeployStartAnim.LoadSynchronous()
+				: CoreAssets->DefaultTurretDeployEndAnim.LoadSynchronous();
+		}
 	}
 
 	if (!SeqToPlay)
 	{
-		return;
+		return nullptr;
 	}
 
 	if (ACharacter* Char = Cast<ACharacter>(Avatar))
@@ -121,10 +139,11 @@ void UGA_Bot_ToggleDeployStance::PlayStanceTransitionAnim(AActor* Avatar, bool b
 		{
 			if (UAnimInstance* AnimInst = MeshComp->GetAnimInstance())
 			{
-				AnimInst->PlaySlotAnimationAsDynamicMontage(SeqToPlay, SlotName, 0.12f, 0.15f, 1.0f);
+				return AnimInst->PlaySlotAnimationAsDynamicMontage(SeqToPlay, SlotName, 0.12f, 0.15f, 1.0f);
 			}
 		}
 	}
+	return nullptr;
 }
 
 void UGA_Bot_ToggleDeployStance::ActivateAbility(
@@ -155,23 +174,16 @@ void UGA_Bot_ToggleDeployStance::ActivateAbility(
 
 	if (bIsCurrentlyDeployed)
 	{
-		// 撤架 -> 恢复机动
-		if (DeployedTag.IsValid())
-		{
-			ASC->RemoveLooseGameplayTag(DeployedTag);
-		}
-		if (MobileTag.IsValid() && !ASC->HasMatchingGameplayTag(MobileTag))
-		{
-			ASC->AddLooseGameplayTag(MobileTag);
-		}
+		// 撤架：过渡动作期间保持定身，收架完成后（或被打断时）再解锁移速并切回 Mobile
 		if (ACharacter* Char = Cast<ACharacter>(Avatar))
 		{
 			if (UCharacterMovementComponent* CMC = Char->GetCharacterMovement())
 			{
-				CMC->MaxWalkSpeed = FMath::Max(150.0f, MobileWalkSpeed);
+				CMC->MaxWalkSpeed = 0.0f;
 			}
 		}
-		PlayStanceTransitionAnim(Avatar, false);
+		bPendingUndeployUnlock = true;
+		ActiveTransitionMontage = PlayStanceTransitionAnim(Avatar, false);
 
 		World->GetTimerManager().SetTimer(
 			TransitionTimerHandle,
@@ -184,6 +196,7 @@ void UGA_Bot_ToggleDeployStance::ActivateAbility(
 	else
 	{
 		// 架设 -> 锁定移动进入炮台态
+		bPendingUndeployUnlock = false;
 		if (APawn* Pawn = Cast<APawn>(Avatar))
 		{
 			if (AAIController* AIC = Cast<AAIController>(Pawn->GetController()))
@@ -216,7 +229,7 @@ void UGA_Bot_ToggleDeployStance::ActivateAbility(
 			ASC->AddLooseGameplayTag(DeployedTag);
 		}
 
-		PlayStanceTransitionAnim(Avatar, true);
+		ActiveTransitionMontage = PlayStanceTransitionAnim(Avatar, true);
 
 		if (UEnemyCombatDirector* Director = World->GetSubsystem<UEnemyCombatDirector>())
 		{
@@ -237,6 +250,17 @@ void UGA_Bot_ToggleDeployStance::OnTransitionFinished()
 {
 	if (IsActive())
 	{
+		AActor* Avatar = GetAvatarActorFromActorInfo();
+		if (bPendingUndeployUnlock)
+		{
+			ForceUndeployIfDeployed(Avatar, MobileWalkSpeed);
+			bPendingUndeployUnlock = false;
+		}
+		if (const ADoomBaseCharacter* DoomChar = Cast<ADoomBaseCharacter>(Avatar); DoomChar && DoomChar->bIsDead)
+		{
+			K2_EndAbility();
+			return;
+		}
 		K2_EndAbility();
 	}
 }
@@ -254,10 +278,13 @@ void UGA_Bot_ToggleDeployStance::EndAbility(
 		{
 			World->GetTimerManager().ClearTimer(TransitionTimerHandle);
 		}
-		if (bWasCancelled)
+		UFPSAnimFunctionLibrary::CFLF_StopMontageIfPlaying(Avatar, ActiveTransitionMontage.Get(), 0.15f);
+		if (bWasCancelled || bPendingUndeployUnlock)
 		{
 			ForceUndeployIfDeployed(Avatar, MobileWalkSpeed);
+			bPendingUndeployUnlock = false;
 		}
 	}
+	ActiveTransitionMontage.Reset();
 	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
 }
