@@ -21,7 +21,6 @@
 #include "Sound/SoundAttenuation.h"
 #include "Sound/SoundBase.h"
 #include "Sound/SoundConcurrency.h"
-#include "Sound/SoundWave.h"
 #include "TimerManager.h"
 
 namespace
@@ -190,32 +189,6 @@ namespace
 		}
 		return false;
 	}
-
-	void AssignOptionalWaveStem(UAudioComponent* AudioComp, const FName ParamName, const TSoftObjectPtr<USoundWave>& WaveAsset)
-	{
-		if (!AudioComp || WaveAsset.IsNull())
-		{
-			return;
-		}
-
-		if (USoundWave* LoadedWave = WaveAsset.LoadSynchronous())
-		{
-			AudioComp->SetWaveParameter(ParamName, LoadedWave);
-		}
-	}
-
-	const TCHAR* LexToString(const EGASMusicState State)
-	{
-		switch (State)
-		{
-		case EGASMusicState::Stopped: return TEXT("Stopped");
-		case EGASMusicState::Explore: return TEXT("Explore");
-		case EGASMusicState::Combat:  return TEXT("Combat");
-		case EGASMusicState::Elite:   return TEXT("Elite");
-		case EGASMusicState::Victory: return TEXT("Victory");
-		default:                      return TEXT("Unknown");
-		}
-	}
 }
 
 // ----------------------------------------------------------------------------
@@ -225,38 +198,6 @@ UGASAudioSettings::UGASAudioSettings()
 {
 	CategoryName = TEXT("Game");
 	SectionName = TEXT("GAS Audio Director");
-
-	ExploreMix.BassGain = 0.65f;
-	ExploreMix.DrumsGain = 0.0f;
-	ExploreMix.OtherGain = 0.55f;
-	ExploreMix.LeadGain = 0.0f;
-	ExploreMix.LowPassCutoffHz = 1500.0f;
-	ExploreMix.MasterVolume = 0.85f;
-	ExploreMix.TransitionTimeSec = 2.0f;
-
-	CombatMix.BassGain = 1.0f;
-	CombatMix.DrumsGain = 1.0f;
-	CombatMix.OtherGain = 1.0f;
-	CombatMix.LeadGain = 0.0f;
-	CombatMix.LowPassCutoffHz = 20000.0f;
-	CombatMix.MasterVolume = 1.0f;
-	CombatMix.TransitionTimeSec = 1.2f;
-
-	EliteMix.BassGain = 1.0f;
-	EliteMix.DrumsGain = 1.0f;
-	EliteMix.OtherGain = 1.0f;
-	EliteMix.LeadGain = 0.85f;
-	EliteMix.LowPassCutoffHz = 20000.0f;
-	EliteMix.MasterVolume = 1.05f;
-	EliteMix.TransitionTimeSec = 1.0f;
-
-	VictoryMix.BassGain = 0.45f;
-	VictoryMix.DrumsGain = 0.0f;
-	VictoryMix.OtherGain = 0.65f;
-	VictoryMix.LeadGain = 0.0f;
-	VictoryMix.LowPassCutoffHz = 3800.0f;
-	VictoryMix.MasterVolume = 0.80f;
-	VictoryMix.TransitionTimeSec = 2.5f;
 }
 
 // ----------------------------------------------------------------------------
@@ -276,15 +217,6 @@ bool UGASAudioSubsystem::ShouldCreateSubsystem(UObject* Outer) const
 void UGASAudioSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
-
-	ActiveMusicComp = nullptr;
-	FadingOutMusicComp.Reset();
-	AmbienceComp = nullptr;
-	CurrentMusicState = EGASMusicState::Stopped;
-	CurrentTrackId = NAME_None;
-	CurrentTrackVolumeMultiplier = 1.0f;
-	bCurrentTrackHasLeadStem = false;
-	ActiveMuffleReasons.Empty();
 }
 
 void UGASAudioSubsystem::OnWorldBeginPlay(UWorld& InWorld)
@@ -300,7 +232,6 @@ void UGASAudioSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 	{
 		EventBus->OnCombatBarkRequested.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleCombatBarkRequested);
 		EventBus->OnActorDied.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusActorDied);
-		EventBus->OnPlayerLowHealthChanged.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusPlayerLowHealthChanged);
 		EventBus->OnCombatHitOccurred.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusCombatHitOccurred);
 		EventBus->OnGameplaySFXRequested.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusGameplaySFXRequested);
 		EventBus->OnSurfaceFeedbackRequested.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusSurfaceFeedbackRequested);
@@ -308,38 +239,17 @@ void UGASAudioSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 		EventBus->OnManagedLoopModulationRequested.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusManagedLoopModulationRequested);
 		EventBus->OnThreatPriorityDuckRequested.AddUniqueDynamic(this, &UGASAudioSubsystem::HandleBusThreatPriorityDuckRequested);
 	}
-
-	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-	if (!Settings)
-	{
-		return;
-	}
-
-	if (Settings->bAutoPlayAmbienceOnBeginPlay && !Settings->DefaultAmbienceBed.IsNull())
-	{
-		if (USoundBase* AmbienceSound = Settings->DefaultAmbienceBed.LoadSynchronous())
-		{
-			PlayAmbienceBed(AmbienceSound, 2.0f, Settings->DefaultAmbienceVolume);
-		}
-	}
-
-	if (Settings->bAutoPlayDefaultMusicOnBeginPlay && Settings->MusicTracks.IsValidIndex(Settings->DefaultTrackIndex))
-	{
-		PlayMusicTrackByIndex(Settings->DefaultTrackIndex, Settings->InitialMusicState, Settings->DefaultCrossfadeSeconds);
-	}
 }
 
 void UGASAudioSubsystem::Deinitialize()
 {
 	if (UWorld* World = GetWorld())
 	{
-		World->GetTimerManager().ClearTimer(MusicDuckReleaseTimerHandle);
 		World->GetTimerManager().ClearTimer(ThreatDuckReleaseTimerHandle);
 		if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 		{
 			EventBus->OnCombatBarkRequested.RemoveDynamic(this, &UGASAudioSubsystem::HandleCombatBarkRequested);
 			EventBus->OnActorDied.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusActorDied);
-			EventBus->OnPlayerLowHealthChanged.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusPlayerLowHealthChanged);
 			EventBus->OnCombatHitOccurred.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusCombatHitOccurred);
 			EventBus->OnGameplaySFXRequested.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusGameplaySFXRequested);
 			EventBus->OnSurfaceFeedbackRequested.RemoveDynamic(this, &UGASAudioSubsystem::HandleBusSurfaceFeedbackRequested);
@@ -350,18 +260,6 @@ void UGASAudioSubsystem::Deinitialize()
 	}
 	bIsThreatDuckActive = false;
 	ActiveThreatPlayerSFXScale = 1.0f;
-
-	DestroyAudioComponentImmediate(ActiveMusicComp);
-	ActiveMusicComp = nullptr;
-
-	if (UAudioComponent* FadingComp = FadingOutMusicComp.Get())
-	{
-		DestroyAudioComponentImmediate(FadingComp);
-	}
-	FadingOutMusicComp.Reset();
-
-	DestroyAudioComponentImmediate(AmbienceComp);
-	AmbienceComp = nullptr;
 
 	for (FGASManagedLoopInstance& LoopInst : ActiveManagedLoops)
 	{
@@ -381,12 +279,6 @@ void UGASAudioSubsystem::Deinitialize()
 
 	CachedFeedbackLibrary.Reset();
 	LastPlayedVariantMap.Empty();
-	bIsMusicDucked = false;
-	CurrentDuckMultiplier = 1.0f;
-
-	ActiveMuffleReasons.Empty();
-	CurrentMusicState = EGASMusicState::Stopped;
-	CurrentTrackId = NAME_None;
 
 	Super::Deinitialize();
 }
@@ -421,17 +313,8 @@ void UGASAudioSubsystem::HandleBusActorDied(AActor* DeadActor, AActor* KillerAct
 	{
 		return;
 	}
-	if (const APawn* DeadPawn = Cast<APawn>(DeadActor); DeadPawn && DeadPawn->IsPlayerControlled())
-	{
-		SetMusicMuffled(false, FName(TEXT("WeaponWheel")));
-	}
 	NotifyCombatKill(KillerActor, DeadActor);
 	StopAllManagedLoopsForActor(DeadActor, 0.08f);
-}
-
-void UGASAudioSubsystem::HandleBusPlayerLowHealthChanged(bool bIsLowHealth)
-{
-	SetMusicMuffled(bIsLowHealth, FName(TEXT("LowHealth")));
 }
 
 void UGASAudioSubsystem::HandleBusCombatHitOccurred(
@@ -532,437 +415,8 @@ void UGASAudioSubsystem::HandleBusThreatPriorityDuckRequested(float HoldSeconds,
 }
 
 // ----------------------------------------------------------------------------
-// 曲目播放与双轨交叉淡变切换
+// 内部组件销毁与调试摘要工具
 // ----------------------------------------------------------------------------
-bool UGASAudioSubsystem::PlayMusicTrackById(const FName TrackId, const EGASMusicState InitialState, const float CrossfadeSeconds)
-{
-	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-	if (!Settings || TrackId.IsNone())
-	{
-		return false;
-	}
-
-	for (const FGASMusicTrackEntry& Entry : Settings->MusicTracks)
-	{
-		if (Entry.TrackId == TrackId)
-		{
-			return StartTrackInternal(Entry, InitialState, CrossfadeSeconds);
-		}
-	}
-
-	UE_LOG(LogTemp, Warning, TEXT("[GASAudioSubsystem] TrackId '%s' not found in UGASAudioSettings::MusicTracks."), *TrackId.ToString());
-	return false;
-}
-
-bool UGASAudioSubsystem::PlayMusicTrackByIndex(const int32 TrackIndex, const EGASMusicState InitialState, const float CrossfadeSeconds)
-{
-	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-	if (!Settings || !Settings->MusicTracks.IsValidIndex(TrackIndex))
-	{
-		UE_LOG(LogTemp, Warning, TEXT("[GASAudioSubsystem] Invalid TrackIndex %d in PlayMusicTrackByIndex."), TrackIndex);
-		return false;
-	}
-
-	return StartTrackInternal(Settings->MusicTracks[TrackIndex], InitialState, CrossfadeSeconds);
-}
-
-bool UGASAudioSubsystem::PlayCustomMusicSound(USoundBase* MusicSound, const EGASMusicState InitialState, const float CrossfadeSeconds, const float VolumeMultiplier, const bool bTrackHasLeadStem)
-{
-	if (!MusicSound)
-	{
-		return false;
-	}
-
-	FGASMusicTrackEntry CustomEntry;
-	CustomEntry.TrackId = MusicSound->GetFName();
-	CustomEntry.MusicSound = MusicSound;
-	CustomEntry.TrackVolumeMultiplier = VolumeMultiplier;
-	CustomEntry.bHasLeadStem = bTrackHasLeadStem;
-	return StartTrackInternal(CustomEntry, InitialState, CrossfadeSeconds);
-}
-
-bool UGASAudioSubsystem::StartTrackInternal(const FGASMusicTrackEntry& Entry, const EGASMusicState InitialState, const float CrossfadeSeconds)
-{
-	UWorld* World = GetWorld();
-	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-	if (!World || !World->IsGameWorld() || !Settings)
-	{
-		return false;
-	}
-
-	if (InitialState == EGASMusicState::Stopped)
-	{
-		StopMusic(CrossfadeSeconds >= 0.0f ? CrossfadeSeconds : Settings->DefaultCrossfadeSeconds);
-		return true;
-	}
-
-	// 若同一首曲目已在播放，仅切换垂直分层状态，避免重头打断节拍
-	if (IsValid(ActiveMusicComp) && ActiveMusicComp->IsPlaying() && !Entry.TrackId.IsNone() && Entry.TrackId == CurrentTrackId)
-	{
-		SetMusicState(InitialState, -1.0f);
-		return true;
-	}
-
-	USoundBase* SoundToPlay = nullptr;
-	if (!Entry.MusicSound.IsNull())
-	{
-		SoundToPlay = Entry.MusicSound.LoadSynchronous();
-	}
-	else if (!Settings->DefaultMusicTemplate.IsNull())
-	{
-		SoundToPlay = Settings->DefaultMusicTemplate.LoadSynchronous();
-	}
-
-	if (!SoundToPlay)
-	{
-		UE_LOG(LogTemp, Warning, TEXT("[GASAudioSubsystem] No MusicSound or DefaultMusicTemplate configured for Track '%s'."), *Entry.TrackId.ToString());
-		return false;
-	}
-
-	const float EffectiveCrossfade = CrossfadeSeconds >= 0.0f ? CrossfadeSeconds : Settings->DefaultCrossfadeSeconds;
-
-	// 清理上一轮仍在淡出的旧组件，确保最多同时存在新旧双轨交叉淡变
-	if (UAudioComponent* PrevFading = FadingOutMusicComp.Get())
-	{
-		DestroyAudioComponentImmediate(PrevFading);
-		FadingOutMusicComp.Reset();
-	}
-
-	if (IsValid(ActiveMusicComp))
-	{
-		FadeOutAndRetireMusicComp(ActiveMusicComp, EffectiveCrossfade);
-		ActiveMusicComp = nullptr;
-	}
-
-	UAudioComponent* NewComp = UGameplayStatics::CreateSound2D(
-		World,
-		SoundToPlay,
-		1.0f,
-		1.0f,
-		0.0f,
-		nullptr,
-		false,
-		false
-	);
-
-	if (!NewComp)
-	{
-		return false;
-	}
-
-	NewComp->bAllowSpatialization = false;
-	NewComp->SetUISound(Settings->bMusicPlaysWhenPaused);
-
-	// 仅在填入有效分轨资源时覆写 MetaSound 输入，未填时保留 MetaSound 资产自身默认值
-	AssignOptionalWaveStem(NewComp, GASAudioParamNames::Wave_Bass, Entry.BassWave);
-	AssignOptionalWaveStem(NewComp, GASAudioParamNames::Wave_Drums, Entry.DrumsWave);
-	AssignOptionalWaveStem(NewComp, GASAudioParamNames::Wave_Other, Entry.OtherWave);
-	if (Entry.bHasLeadStem)
-	{
-		AssignOptionalWaveStem(NewComp, GASAudioParamNames::Wave_Lead, Entry.LeadWave);
-	}
-
-	ActiveMusicComp = NewComp;
-	CurrentTrackId = Entry.TrackId;
-	CurrentTrackVolumeMultiplier = FMath::Max(0.0f, Entry.TrackVolumeMultiplier);
-	bCurrentTrackHasLeadStem = Entry.bHasLeadStem;
-	CurrentMusicState = InitialState;
-
-	// 起播前先以极短平滑时间预设目标混音参数，避免首帧突兀爆出全轨鼓点
-	const FGASMusicStateMix InitialMix = GetMixForState(InitialState);
-	ApplyMixToComponent(NewComp, InitialMix, 0.05f, false);
-
-	const float DuckMult = bIsMusicDucked ? CurrentDuckMultiplier : 1.0f;
-	const float TargetStartVolume = FMath::Max(MinActiveAudioVolume, CurrentTrackVolumeMultiplier * InitialMix.MasterVolume * DuckMult);
-	if (EffectiveCrossfade > KINDA_SMALL_NUMBER)
-	{
-		NewComp->FadeIn(EffectiveCrossfade, TargetStartVolume);
-	}
-	else
-	{
-		NewComp->SetVolumeMultiplier(TargetStartVolume);
-		NewComp->Play();
-	}
-
-	OnMusicStateChanged.Broadcast(CurrentMusicState);
-	return true;
-}
-
-// ----------------------------------------------------------------------------
-// 状态切换、停播与压闷滤波
-// ----------------------------------------------------------------------------
-void UGASAudioSubsystem::SetMusicState(const EGASMusicState NewState, const float OverrideTransitionSeconds)
-{
-	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-
-	if (NewState == EGASMusicState::Stopped)
-	{
-		const float FadeTime = OverrideTransitionSeconds >= 0.0f
-			? OverrideTransitionSeconds
-			: (Settings ? Settings->DefaultCrossfadeSeconds : 1.5f);
-		StopMusic(FadeTime);
-		return;
-	}
-
-	// 若尚未起播任何曲目且配置了默认曲目，按目标状态直接拉起播放
-	if (!IsValid(ActiveMusicComp) || !ActiveMusicComp->IsPlaying())
-	{
-		if (Settings && Settings->MusicTracks.IsValidIndex(Settings->DefaultTrackIndex))
-		{
-			PlayMusicTrackByIndex(Settings->DefaultTrackIndex, NewState, OverrideTransitionSeconds);
-			return;
-		}
-	}
-
-	const bool bStateChanged = (CurrentMusicState != NewState);
-	CurrentMusicState = NewState;
-	ApplyCurrentMixToActiveMusic(OverrideTransitionSeconds);
-
-	if (bStateChanged)
-	{
-		OnMusicStateChanged.Broadcast(CurrentMusicState);
-	}
-}
-
-void UGASAudioSubsystem::StopMusic(const float FadeOutSeconds)
-{
-	if (UAudioComponent* PrevFading = FadingOutMusicComp.Get())
-	{
-		DestroyAudioComponentImmediate(PrevFading);
-		FadingOutMusicComp.Reset();
-	}
-
-	if (IsValid(ActiveMusicComp))
-	{
-		FadeOutAndRetireMusicComp(ActiveMusicComp, FMath::Max(0.0f, FadeOutSeconds));
-		ActiveMusicComp = nullptr;
-	}
-
-	const bool bStateChanged = (CurrentMusicState != EGASMusicState::Stopped);
-	CurrentMusicState = EGASMusicState::Stopped;
-	CurrentTrackId = NAME_None;
-
-	if (bStateChanged)
-	{
-		OnMusicStateChanged.Broadcast(CurrentMusicState);
-	}
-}
-
-void UGASAudioSubsystem::SetMusicMuffled(const bool bMuffled, FName Reason)
-{
-	if (Reason.IsNone())
-	{
-		Reason = FName(TEXT("Default"));
-	}
-
-	const bool bWasMuffled = IsMusicMuffled();
-	if (bMuffled)
-	{
-		ActiveMuffleReasons.Add(Reason);
-	}
-	else
-	{
-		ActiveMuffleReasons.Remove(Reason);
-	}
-
-	const bool bIsMuffledNow = IsMusicMuffled();
-	if (bWasMuffled != bIsMuffledNow && IsValid(ActiveMusicComp) && CurrentMusicState != EGASMusicState::Stopped)
-	{
-		const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-		const float TransitionSec = Settings ? Settings->MuffleTransitionSeconds : 0.2f;
-		ApplyCurrentMixToActiveMusic(TransitionSec);
-	}
-	TraceAudioEvent(FString::Printf(TEXT("SetMusicMuffled(%d, %s) -> active=%d"), bMuffled ? 1 : 0, *Reason.ToString(), ActiveMuffleReasons.Num()), FColor::Cyan);
-}
-
-void UGASAudioSubsystem::ClearAllMusicMuffles()
-{
-	const bool bWasMuffled = IsMusicMuffled();
-	ActiveMuffleReasons.Empty();
-
-	if (bWasMuffled && IsValid(ActiveMusicComp) && CurrentMusicState != EGASMusicState::Stopped)
-	{
-		const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-		const float TransitionSec = Settings ? Settings->MuffleTransitionSeconds : 0.2f;
-		ApplyCurrentMixToActiveMusic(TransitionSec);
-	}
-}
-
-// ----------------------------------------------------------------------------
-// 2D 全局环境底床
-// ----------------------------------------------------------------------------
-bool UGASAudioSubsystem::PlayAmbienceBed(USoundBase* AmbienceSound, const float FadeInSeconds, const float VolumeMultiplier)
-{
-	UWorld* World = GetWorld();
-	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-	if (!World || !World->IsGameWorld() || !AmbienceSound)
-	{
-		return false;
-	}
-
-	const float TargetVol = VolumeMultiplier >= 0.0f
-		? VolumeMultiplier
-		: (Settings ? Settings->DefaultAmbienceVolume : 0.45f);
-	const float EffectiveFade = FMath::Max(0.0f, FadeInSeconds);
-
-	// 同一环境音已在播时仅平滑调音量，不重新从头起播
-	if (IsValid(AmbienceComp) && AmbienceComp->IsPlaying() && AmbienceComp->GetSound() == AmbienceSound)
-	{
-		AmbienceComp->AdjustVolume(EffectiveFade, FMath::Max(MinActiveAudioVolume, TargetVol));
-		return true;
-	}
-
-	if (IsValid(AmbienceComp))
-	{
-		AmbienceComp->bAutoDestroy = true;
-		if (EffectiveFade > KINDA_SMALL_NUMBER)
-		{
-			AmbienceComp->FadeOut(EffectiveFade, 0.0f);
-		}
-		else
-		{
-			DestroyAudioComponentImmediate(AmbienceComp);
-		}
-		AmbienceComp = nullptr;
-	}
-
-	UAudioComponent* NewAmbience = UGameplayStatics::CreateSound2D(
-		World,
-		AmbienceSound,
-		1.0f,
-		1.0f,
-		0.0f,
-		nullptr,
-		false,
-		false
-	);
-
-	if (!NewAmbience)
-	{
-		return false;
-	}
-
-	NewAmbience->bAllowSpatialization = false;
-	AmbienceComp = NewAmbience;
-
-	if (EffectiveFade > KINDA_SMALL_NUMBER)
-	{
-		NewAmbience->FadeIn(EffectiveFade, FMath::Max(MinActiveAudioVolume, TargetVol));
-	}
-	else
-	{
-		NewAmbience->SetVolumeMultiplier(FMath::Max(MinActiveAudioVolume, TargetVol));
-		NewAmbience->Play();
-	}
-
-	return true;
-}
-
-void UGASAudioSubsystem::StopAmbienceBed(const float FadeOutSeconds)
-{
-	if (!IsValid(AmbienceComp))
-	{
-		AmbienceComp = nullptr;
-		return;
-	}
-
-	const float EffectiveFade = FMath::Max(0.0f, FadeOutSeconds);
-	if (EffectiveFade > KINDA_SMALL_NUMBER && AmbienceComp->IsPlaying())
-	{
-		AmbienceComp->bAutoDestroy = true;
-		AmbienceComp->FadeOut(EffectiveFade, 0.0f);
-	}
-	else
-	{
-		DestroyAudioComponentImmediate(AmbienceComp);
-	}
-	AmbienceComp = nullptr;
-}
-
-// ----------------------------------------------------------------------------
-// 内部混音参数同步与组件销毁工具
-// ----------------------------------------------------------------------------
-void UGASAudioSubsystem::ApplyMixToComponent(UAudioComponent* TargetComp, const FGASMusicStateMix& Mix, const float TransitionSeconds, const bool bApplyVolumeViaAdjust) const
-{
-	if (!IsValid(TargetComp))
-	{
-		return;
-	}
-
-	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-	const float EffectiveTransition = FMath::Max(0.02f, TransitionSeconds);
-	const float EffectiveLeadGain = bCurrentTrackHasLeadStem ? Mix.LeadGain : 0.0f;
-
-	float EffectiveCutoffHz = Mix.LowPassCutoffHz;
-	if (IsMusicMuffled() && Settings)
-	{
-		EffectiveCutoffHz = FMath::Min(EffectiveCutoffHz, Settings->MuffledLowPassCutoffHz);
-	}
-
-	TargetComp->SetFloatParameter(GASAudioParamNames::FadeTimeSec, EffectiveTransition);
-	TargetComp->SetFloatParameter(GASAudioParamNames::BassGain, Mix.BassGain);
-	TargetComp->SetFloatParameter(GASAudioParamNames::DrumsGain, Mix.DrumsGain);
-	TargetComp->SetFloatParameter(GASAudioParamNames::OtherGain, Mix.OtherGain);
-	TargetComp->SetFloatParameter(GASAudioParamNames::LeadGain, EffectiveLeadGain);
-	TargetComp->SetFloatParameter(GASAudioParamNames::LowPassCutoffHz, EffectiveCutoffHz);
-
-	if (bApplyVolumeViaAdjust)
-	{
-		const float DuckMult = bIsMusicDucked ? CurrentDuckMultiplier : 1.0f;
-		const float TargetVolume = FMath::Max(MinActiveAudioVolume, CurrentTrackVolumeMultiplier * Mix.MasterVolume * DuckMult);
-		TargetComp->AdjustVolume(EffectiveTransition, TargetVolume);
-	}
-}
-
-void UGASAudioSubsystem::ApplyCurrentMixToActiveMusic(const float OverrideTransitionSeconds)
-{
-	if (!IsValid(ActiveMusicComp) || CurrentMusicState == EGASMusicState::Stopped)
-	{
-		return;
-	}
-
-	const FGASMusicStateMix Mix = GetMixForState(CurrentMusicState);
-	const float TransitionSec = OverrideTransitionSeconds >= 0.0f ? OverrideTransitionSeconds : Mix.TransitionTimeSec;
-	ApplyMixToComponent(ActiveMusicComp, Mix, TransitionSec, true);
-}
-
-FGASMusicStateMix UGASAudioSubsystem::GetMixForState(const EGASMusicState State) const
-{
-	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-	if (!Settings)
-	{
-		return FGASMusicStateMix();
-	}
-
-	switch (State)
-	{
-	case EGASMusicState::Explore: return Settings->ExploreMix;
-	case EGASMusicState::Combat:  return Settings->CombatMix;
-	case EGASMusicState::Elite:   return Settings->EliteMix;
-	case EGASMusicState::Victory: return Settings->VictoryMix;
-	default:                      return Settings->ExploreMix;
-	}
-}
-
-void UGASAudioSubsystem::FadeOutAndRetireMusicComp(UAudioComponent* Comp, const float FadeOutSeconds)
-{
-	if (!IsValid(Comp))
-	{
-		return;
-	}
-
-	if (FadeOutSeconds > KINDA_SMALL_NUMBER && Comp->IsPlaying())
-	{
-		Comp->bAutoDestroy = true;
-		Comp->FadeOut(FadeOutSeconds, 0.0f);
-		FadingOutMusicComp = Comp;
-	}
-	else
-	{
-		DestroyAudioComponentImmediate(Comp);
-	}
-}
-
 void UGASAudioSubsystem::DestroyAudioComponentImmediate(UAudioComponent* Comp)
 {
 	if (!IsValid(Comp))
@@ -977,13 +431,9 @@ void UGASAudioSubsystem::DestroyAudioComponentImmediate(UAudioComponent* Comp)
 FString UGASAudioSubsystem::GetAudioDebugString() const
 {
 	return FString::Printf(
-		TEXT("Track: %s | State: %s | Muffled: %s (%d) | Ducked: %s | Ambience: %s | Loops: %d | FeedbackLib: %s"),
-		*CurrentTrackId.ToString(),
-		LexToString(CurrentMusicState),
-		IsMusicMuffled() ? TEXT("Yes") : TEXT("No"),
-		ActiveMuffleReasons.Num(),
-		bIsMusicDucked ? TEXT("Yes") : TEXT("No"),
-		(IsValid(AmbienceComp) && AmbienceComp->IsPlaying()) ? TEXT("Playing") : TEXT("Idle"),
+		TEXT("ThreatSFXScale: %.2f (Active=%d) | Loops: %d | FeedbackLib: %s"),
+		ActiveThreatPlayerSFXScale,
+		bIsThreatDuckActive ? 1 : 0,
 		ActiveManagedLoops.Num(),
 		GetFeedbackLibrary() ? TEXT("Loaded") : TEXT("Missing")
 	);
@@ -1437,52 +887,6 @@ void UGASAudioSubsystem::NotifyCombatKill(AActor* KillerActor, AActor* VictimAct
 	OnPlayerCombatHitFeedback.Broadcast(false, true);
 }
 
-void UGASAudioSubsystem::TriggerMusicDuck(const float HoldSeconds, const float DuckMultiplier)
-{
-	UWorld* World = GetWorld();
-	if (!World || !World->IsGameWorld() || !IsValid(ActiveMusicComp) || CurrentMusicState == EGASMusicState::Stopped)
-	{
-		return;
-	}
-
-	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-	const float AttackSec = Settings ? Settings->MusicDuckAttackSeconds : 0.04f;
-	const float TargetMult = FMath::Clamp(
-		DuckMultiplier > 0.0f ? DuckMultiplier : (Settings ? Settings->MusicDuckVolumeMultiplier : 0.52f),
-		0.1f,
-		1.0f
-	);
-
-	bIsMusicDucked = true;
-	CurrentDuckMultiplier = TargetMult;
-	ApplyCurrentMixToActiveMusic(AttackSec);
-	TraceAudioEvent(FString::Printf(TEXT("MusicDuck(Hold=%.2fs, Mult=%.2f)"), HoldSeconds, TargetMult), FColor::Yellow);
-
-	World->GetTimerManager().ClearTimer(MusicDuckReleaseTimerHandle);
-	World->GetTimerManager().SetTimer(
-		MusicDuckReleaseTimerHandle,
-		this,
-		&UGASAudioSubsystem::HandleMusicDuckRelease,
-		FMath::Max(0.02f, HoldSeconds),
-		false
-	);
-}
-
-void UGASAudioSubsystem::HandleMusicDuckRelease()
-{
-	if (!bIsMusicDucked)
-	{
-		return;
-	}
-
-	bIsMusicDucked = false;
-	CurrentDuckMultiplier = 1.0f;
-
-	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-	const float ReleaseSec = Settings ? Settings->MusicDuckReleaseSeconds : 0.25f;
-	ApplyCurrentMixToActiveMusic(ReleaseSec);
-}
-
 void UGASAudioSubsystem::TriggerThreatPriorityDuck(const float HoldSeconds, const float MusicDuckMult, const float PlayerSFXVolumeScale)
 {
 	UWorld* World = GetWorld();
@@ -1491,13 +895,12 @@ void UGASAudioSubsystem::TriggerThreatPriorityDuck(const float HoldSeconds, cons
 		return;
 	}
 
-	TriggerMusicDuck(HoldSeconds, MusicDuckMult);
 	bIsThreatDuckActive = true;
 	ActiveThreatPlayerSFXScale = FMath::Clamp(PlayerSFXVolumeScale, 0.15f, 1.0f);
 
 	TraceAudioEvent(
-		FString::Printf(TEXT("ThreatPriorityDuck(Hold=%.2fs, Music=%.2f, PlayerSFX=%.2f)"),
-			HoldSeconds, MusicDuckMult, ActiveThreatPlayerSFXScale),
+		FString::Printf(TEXT("ThreatPriorityDuck(Hold=%.2fs, PlayerSFX=%.2f)"),
+			HoldSeconds, ActiveThreatPlayerSFXScale),
 		FColor::Red
 	);
 
@@ -1522,16 +925,9 @@ void UGASAudioSubsystem::ClearThreatPriorityDuck()
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(ThreatDuckReleaseTimerHandle);
-		World->GetTimerManager().ClearTimer(MusicDuckReleaseTimerHandle);
 	}
 	bIsThreatDuckActive = false;
 	ActiveThreatPlayerSFXScale = 1.0f;
-	if (bIsMusicDucked)
-	{
-		bIsMusicDucked = false;
-		CurrentDuckMultiplier = 1.0f;
-		ApplyCurrentMixToActiveMusic(0.10f);
-	}
 }
 
 namespace
@@ -2004,33 +1400,6 @@ void UGASAudioSubsystem::HandleLoopOwnerDestroyed(AActor* DestroyedActor)
 }
 
 // ----------------------------------------------------------------------------
-// 单节点遭遇战调度接口
-// ----------------------------------------------------------------------------
-void UGASAudioSubsystem::NotifyEncounterWaveStarted(const int32 WaveIndex, const int32 TotalWaves)
-{
-	const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-	if (TotalWaves >= 2 && WaveIndex >= TotalWaves - 1)
-	{
-		if (Settings && !Settings->ClimaxTrackId.IsNone())
-		{
-			if (PlayMusicTrackById(Settings->ClimaxTrackId, EGASMusicState::Elite, Settings->ClimaxCrossfadeSeconds))
-			{
-				return;
-			}
-		}
-		SetMusicState(EGASMusicState::Elite);
-		return;
-	}
-
-	SetMusicState(EGASMusicState::Combat);
-}
-
-void UGASAudioSubsystem::NotifyEncounterCleared()
-{
-	SetMusicState(EGASMusicState::Victory);
-}
-
-// ----------------------------------------------------------------------------
 // CS 风格运行时音频控制台指令 (PIE 中按 ~ 打开控制台输入 gas.*)
 // ----------------------------------------------------------------------------
 namespace
@@ -2053,175 +1422,6 @@ namespace
 		}
 		return InWorld->GetSubsystem<UGASAudioSubsystem>();
 	}
-
-	bool ParseMusicStateToken(const FString& Token, EGASMusicState& OutState)
-	{
-		if (Token.Equals(TEXT("explore"), ESearchCase::IgnoreCase) || Token.Equals(TEXT("0")))
-		{
-			OutState = EGASMusicState::Explore;
-			return true;
-		}
-		if (Token.Equals(TEXT("combat"), ESearchCase::IgnoreCase) || Token.Equals(TEXT("1")))
-		{
-			OutState = EGASMusicState::Combat;
-			return true;
-		}
-		if (Token.Equals(TEXT("elite"), ESearchCase::IgnoreCase) || Token.Equals(TEXT("2")))
-		{
-			OutState = EGASMusicState::Elite;
-			return true;
-		}
-		if (Token.Equals(TEXT("victory"), ESearchCase::IgnoreCase) || Token.Equals(TEXT("3")))
-		{
-			OutState = EGASMusicState::Victory;
-			return true;
-		}
-		if (Token.Equals(TEXT("stop"), ESearchCase::IgnoreCase) || Token.Equals(TEXT("stopped"), ESearchCase::IgnoreCase))
-		{
-			OutState = EGASMusicState::Stopped;
-			return true;
-		}
-		return false;
-	}
-
-	FAutoConsoleCommandWithWorldAndArgs CmdGASMusic(
-		TEXT("gas.music"),
-		TEXT("Switch adaptive music vertical mix state in PIE: gas.music <explore|combat|elite|victory|stop> [fadeSec]"),
-		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
-		{
-			UGASAudioSubsystem* Sub = GetAudioSubsystemForConsole(World);
-			if (!Sub)
-			{
-				return;
-			}
-
-			if (Args.Num() == 0)
-			{
-				PrintAudioConsoleFeedback(TEXT("Usage: gas.music <explore|combat|elite|victory|stop> [fadeSec]"), FColor::Yellow);
-				return;
-			}
-
-			EGASMusicState TargetState = EGASMusicState::Explore;
-			if (!ParseMusicStateToken(Args[0], TargetState))
-			{
-				PrintAudioConsoleFeedback(FString::Printf(TEXT("Unknown state '%s'. Use: explore, combat, elite, victory, stop."), *Args[0]), FColor::Red);
-				return;
-			}
-
-			const float OverrideFade = (Args.Num() >= 2) ? FCString::Atof(*Args[1]) : -1.0f;
-			Sub->SetMusicState(TargetState, OverrideFade);
-			PrintAudioConsoleFeedback(Sub->GetAudioDebugString(), FColor::Green);
-		})
-	);
-
-	FAutoConsoleCommandWithWorldAndArgs CmdGASTrack(
-		TEXT("gas.track"),
-		TEXT("Crossfade to track by ID or index: gas.track <TrackId|Index> [explore|combat|elite|victory] [crossfadeSec]"),
-		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
-		{
-			UGASAudioSubsystem* Sub = GetAudioSubsystemForConsole(World);
-			if (!Sub)
-			{
-				return;
-			}
-
-			if (Args.Num() == 0)
-			{
-				PrintAudioConsoleFeedback(TEXT("Usage: gas.track <TrackId|Index> [explore|combat|elite|victory] [crossfadeSec]"), FColor::Yellow);
-				return;
-			}
-
-			EGASMusicState InitialState = Sub->GetCurrentMusicState();
-			if (InitialState == EGASMusicState::Stopped)
-			{
-				InitialState = EGASMusicState::Combat;
-			}
-			if (Args.Num() >= 2)
-			{
-				ParseMusicStateToken(Args[1], InitialState);
-			}
-
-			const float CrossfadeSec = (Args.Num() >= 3) ? FCString::Atof(*Args[2]) : -1.0f;
-
-			bool bOk = false;
-			if (Args[0].IsNumeric())
-			{
-				bOk = Sub->PlayMusicTrackByIndex(FCString::Atoi(*Args[0]), InitialState, CrossfadeSec);
-			}
-			else
-			{
-				bOk = Sub->PlayMusicTrackById(FName(*Args[0]), InitialState, CrossfadeSec);
-			}
-
-			PrintAudioConsoleFeedback(
-				bOk ? Sub->GetAudioDebugString() : FString::Printf(TEXT("Track '%s' not found."), *Args[0]),
-				bOk ? FColor::Green : FColor::Red
-			);
-		})
-	);
-
-	FAutoConsoleCommandWithWorldAndArgs CmdGASMuffle(
-		TEXT("gas.muffle"),
-		TEXT("Toggle low-pass muffle filter: gas.muffle <1|0> [reason]"),
-		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
-		{
-			UGASAudioSubsystem* Sub = GetAudioSubsystemForConsole(World);
-			if (!Sub)
-			{
-				return;
-			}
-
-			if (Args.Num() == 0)
-			{
-				PrintAudioConsoleFeedback(TEXT("Usage: gas.muffle <1|0> [reason]"), FColor::Yellow);
-				return;
-			}
-
-			const bool bEnable = Args[0].Equals(TEXT("1")) || Args[0].Equals(TEXT("true"), ESearchCase::IgnoreCase) || Args[0].Equals(TEXT("on"), ESearchCase::IgnoreCase);
-			const FName Reason = (Args.Num() >= 2) ? FName(*Args[1]) : FName(TEXT("Console"));
-			Sub->SetMusicMuffled(bEnable, Reason);
-			PrintAudioConsoleFeedback(Sub->GetAudioDebugString(), FColor::Green);
-		})
-	);
-
-	FAutoConsoleCommandWithWorldAndArgs CmdGASAmbience(
-		TEXT("gas.ambience"),
-		TEXT("Control 2D wind ambience bed: gas.ambience <0|volume>"),
-		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
-		{
-			UGASAudioSubsystem* Sub = GetAudioSubsystemForConsole(World);
-			if (!Sub)
-			{
-				return;
-			}
-
-			if (Args.Num() == 0)
-			{
-				PrintAudioConsoleFeedback(TEXT("Usage: gas.ambience <0|volume> (e.g. 0 to mute, 0.65 to play)"), FColor::Yellow);
-				return;
-			}
-
-			const float Vol = FCString::Atof(*Args[0]);
-			if (Vol <= 0.0f)
-			{
-				Sub->StopAmbienceBed(1.0f);
-			}
-			else
-			{
-				const UGASAudioSettings* Settings = GetDefault<UGASAudioSettings>();
-				USoundBase* AmbSound = (Settings && !Settings->DefaultAmbienceBed.IsNull())
-					? Settings->DefaultAmbienceBed.LoadSynchronous()
-					: nullptr;
-				if (!AmbSound)
-				{
-					PrintAudioConsoleFeedback(TEXT("DefaultAmbienceBed is not configured in GAS Audio Director."), FColor::Red);
-					return;
-				}
-				Sub->PlayAmbienceBed(AmbSound, 1.0f, Vol);
-			}
-			PrintAudioConsoleFeedback(Sub->GetAudioDebugString(), FColor::Green);
-		})
-	);
 
 	FAutoConsoleCommandWithWorldAndArgs CmdGASAudioStatus(
 		TEXT("gas.audio.status"),
@@ -2527,7 +1727,7 @@ namespace
 		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
 		{
 			PrintAudioConsoleFeedback(
-				TEXT("gas.music | gas.track | gas.muffle | gas.ambience | gas.sfx | gas.sfx.3d | gas.audio.list [filter] | gas.audio.loops | gas.audio.loop <start|stop|stopall> | gas.audio.trace <1|0> | gas.audio.stubs <1|0> | gas.audio.status | gas.audio.help"),
+				TEXT("gas.sfx | gas.sfx.3d | gas.audio.list [filter] | gas.audio.loops | gas.audio.loop <start|stop|stopall> | gas.audio.trace <1|0> | gas.audio.stubs <1|0> | gas.audio.status | gas.audio.help | (Music/Ambience: gas.music.stack | gas.music.state | gas.music.next | gas.music.testpress | gas.ambience)"),
 				FColor::Cyan
 			);
 		})

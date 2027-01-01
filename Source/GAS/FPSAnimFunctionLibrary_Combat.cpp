@@ -171,19 +171,23 @@ bool UFPSAnimFunctionLibrary::CFLF_ApplyDamageToTarget(
 	AController* InstigatorController = InstigatorActor ? InstigatorActor->GetInstigatorController() : nullptr;
 	UGameplayStatics::ApplyDamage(TargetActor, DamageAmount, InstigatorController, InstigatorActor, nullptr);
 
-	if (UCombatEventBusSubsystem* EventBus = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
+	// 仅对 Pawn 级受击目标广播战斗命中，避免无 ASC 的墙体/静态场景触发战斗配乐、受击闪白与顿帧
+	if (TargetActor->IsA<APawn>())
 	{
-		const FGameplayTag WeakspotTag = FGameplayTag::RequestGameplayTag(FName("Event.Hit.Weakspot"), false);
-		const bool bIsWeakspot = WeakspotTag.IsValid() && HitEventTag.IsValid() && HitEventTag.MatchesTag(WeakspotTag);
-		EventBus->BroadcastCombatHit(
-			InstigatorActor,
-			TargetActor,
-			bIsWeakspot,
-			DamageAmount,
-			false,
-			TargetActor->GetActorLocation(),
-			FVector::UpVector
-		);
+		if (UCombatEventBusSubsystem* EventBus = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetSubsystem<UCombatEventBusSubsystem>() : nullptr)
+		{
+			const FGameplayTag WeakspotTag = FGameplayTag::RequestGameplayTag(FName("Event.Hit.Weakspot"), false);
+			const bool bIsWeakspot = WeakspotTag.IsValid() && HitEventTag.IsValid() && HitEventTag.MatchesTag(WeakspotTag);
+			EventBus->BroadcastCombatHit(
+				InstigatorActor,
+				TargetActor,
+				bIsWeakspot,
+				DamageAmount,
+				false,
+				TargetActor->GetActorLocation(),
+				FVector::UpVector
+			);
+		}
 	}
 
 	return true;

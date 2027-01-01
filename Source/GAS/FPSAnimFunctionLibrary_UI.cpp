@@ -12,6 +12,7 @@
 #include "NiagaraComponent.h"
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraSystem.h"
+#include "CombatEventBusSubsystem.h"
 #include "CombatJuiceSubsystem.h"
 #include "DoomAttributeSet.h"
 #include "DoomBaseCharacter.h"
@@ -608,8 +609,11 @@ bool UFPSAnimFunctionLibrary::CFLF_SoftRespawnPlayer(AActor* PlayerActor)
 
 	if (UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
 	{
-		AudioSub->ClearAllMusicMuffles();
 		AudioSub->ClearThreatPriorityDuck();
+	}
+	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
+	{
+		EventBus->BroadcastClearMusicSuppression();
 	}
 
 	PlayerChar->ResetTransientPlayerFeedback();

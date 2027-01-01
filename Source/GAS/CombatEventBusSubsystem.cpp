@@ -110,3 +110,23 @@ void UCombatEventBusSubsystem::BroadcastWarningPulse(AActor* TargetActor, float 
 {
 	OnWarningPulseRequested.Broadcast(TargetActor, PulseAlpha);
 }
+
+void UCombatEventBusSubsystem::BroadcastEncounterMusicStateChanged(bool bActive, bool bIsClimax)
+{
+	OnEncounterMusicStateChanged.Broadcast(bActive, bIsClimax);
+}
+
+void UCombatEventBusSubsystem::BroadcastMusicDuckRequested(float HoldSeconds, float DuckMultiplier)
+{
+	OnMusicDuckRequested.Broadcast(HoldSeconds, DuckMultiplier);
+}
+
+void UCombatEventBusSubsystem::BroadcastMusicMuffleChanged(FName Reason, bool bEnable)
+{
+	OnMusicMuffleChanged.Broadcast(Reason, bEnable);
+}
+
+void UCombatEventBusSubsystem::BroadcastClearMusicSuppression()
+{
+	OnMusicSuppressionClearRequested.Broadcast();
+}

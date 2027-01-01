@@ -7,7 +7,6 @@
 #include "Components/PointLightComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/World.h"
-#include "GASAudioSubsystem.h"
 #include "HAL/PlatformTime.h"
 #include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInterface.h"
@@ -295,19 +294,14 @@ bool UCombatJuiceSubsystem::TriggerHitstop(float DurationRealSec, float HitstopT
 		return false;
 	}
 
-	// 若已存在更高优先级的慢动作层（如武器轮盘），绝不抢占时间膨胀
+	// 武器轮盘层或更高优先级慢动作层激活时绝不抢占时间膨胀
+	if (TimeDilationLayers.Contains(CombatJuiceConstants::LayerWeaponWheel))
+	{
+		return false;
+	}
 	for (const auto& Pair : TimeDilationLayers)
 	{
 		if (Pair.Value.Priority > CombatJuiceConstants::PriorityHitstop)
-		{
-			return false;
-		}
-	}
-
-	// 兼容保护：即使武器轮盘蓝图暂未接入 SetWeaponWheelSlowMo，压闷+极低全局时速下也绝不覆盖
-	if (const UGASAudioSubsystem* AudioSub = World->GetSubsystem<UGASAudioSubsystem>())
-	{
-		if (AudioSub->IsMusicMuffled() && UGameplayStatics::GetGlobalTimeDilation(World) <= 0.25f)
 		{
 			return false;
 		}
