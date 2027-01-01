@@ -71,7 +71,8 @@ enum class EGASFeedbackEvent : uint8
 	BotBark_ThrowGrenade UMETA(DisplayName = "Bot Bark - Throw Grenade (3D 扔雷驱赶语音)"),
 	BotBark_SummonDrone  UMETA(DisplayName = "Bot Bark - Summon Drone (3D 召唤无人机语音)"),
 	BotBark_Flanking     UMETA(DisplayName = "Bot Bark - Flanking (3D 侧翼包抄语音)"),
-	BotBark_Advancing    UMETA(DisplayName = "Bot Bark - Advancing on LKP (3D 推进压迫语音)")
+	BotBark_Advancing    UMETA(DisplayName = "Bot Bark - Advancing on LKP (3D 推进压迫语音)"),
+	GrappleBite          UMETA(DisplayName = "Grapple Bite (3D 锚点咬合)")
 };
 
 /**

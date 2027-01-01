@@ -110,6 +110,11 @@ public:
 		float VolumeScale = 1.0f,
 		float PitchScale = 1.0f);
 
+
+	/**
+	 * 由 UGASAudioSubsystem 监听，在 DA_Feedback_Master 先精确查 (EventType, SurfaceType) 再回退 Default，同时触发 2D/3D 音效与可选 VFX（Impact/Footstep 受单帧并发上限与威胁压低约束）。
+	 * 非直观参数：Location 为零时回退 ContextActor 位置；Normal 控无附着 VFX 朝向（Impact 时沿法线外推 5cm）；AttachedTo 非空时改为挂接组件跟随播放。
+	 */
 	UFUNCTION(BlueprintCallable, Category = "GAS|EventBus|Audio")
 	void BroadcastSurfaceFeedback(
 		EGASFeedbackEvent EventType,

@@ -234,10 +234,10 @@ void UGA_GrappleDash::StartPullPhase()
 	}
 	UFPSAnimFunctionLibrary::CFLF_SpawnImpactFlash(this, AttachLoc, -PullDir, CableEmissiveColor, 5500.0f, 420.0f, 0.10f);
 
-	// 3D 金属咬合声 + 托管收绳循环音
+	// 3D 锚点咬合声 + 托管收绳循环音
 	if (UCombatEventBusSubsystem* EventBus = World->GetSubsystem<UCombatEventBusSubsystem>())
 	{
-		EventBus->BroadcastSurfaceFeedback(EGASFeedbackEvent::Impact, EPhysicalSurface::SurfaceType2, AttachLoc, -PullDir, Avatar, 1.15f, 1.25f);
+		EventBus->BroadcastGameplaySFX(EGASFeedbackEvent::GrappleBite, AttachLoc, Avatar);
 		EventBus->BroadcastManagedLoop(Avatar, true, EGASFeedbackEvent::GrappleReelLoop, GrappleDashConstants::GrappleReelLoopKey, false, EPhysicalSurface::SurfaceType_Default, 0.04f, 0.85f);
 	}
 
@@ -529,6 +529,7 @@ void UGA_GrappleDash::EnsureCableComponent(AActor* Avatar)
 	ActiveCableComp->SetVisibility(true);
 }
 
+// [机理] Bite 期按时长线性伸展并加垂坠松弛，Pull 期切零重力绷直驱动 UCableComponent（旋钮组：Grapple|Visuals）
 void UGA_GrappleDash::UpdateCableVisual()
 {
 	if (!ActiveCableComp || !ActiveAnchor.IsValid())

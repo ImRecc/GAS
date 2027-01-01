@@ -61,7 +61,9 @@ void UCombatEventBusSubsystem::BroadcastGameplaySFX(
 	OnGameplaySFXRequested.Broadcast(EventType, Location, ContextActor, VolumeScale, PitchScale);
 }
 
-void UCombatEventBusSubsystem::BroadcastSurfaceFeedback(
+void UCombatEventBusSubsystem::BroadcastSurfaceFeedback
+
+(
 	EGASFeedbackEvent EventType,
 	EPhysicalSurface SurfaceType,
 	FVector Location,
